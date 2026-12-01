@@ -110,6 +110,7 @@ tidal-rust/
 ## 5. Desktop Navigation, Catalog, and Settings
 
 - [x] Use **TIDE** as the app name in the macOS menu bar, window title, and executable. Match TIDAL's menu order and sidebar styling, and support sidebar collapse and playlist sorting.
+- [x] Windows/Linux: no system title bar. A 256 × 28 menu-bar capsule (wave logo, File … Help) sits at the top centre, smaller than the Now Playing tabs; menus drop down under it, keep shortcuts and text-edit focus, and the bar carries minimize/maximize/close, drag, double-click maximize and edge resizing. macOS keeps its native menu. Checked on Windows 11 (4K, 240 Hz).
 - [x] Add artist pages with top tracks, albums, EPs and singles, and biography when available. Add album pages with artwork, release information, track lists, Play, and Shuffle. Open both from catalog search and track links.
 - [x] Use Playtype's **Nationale** in Light, Regular, Medium, DemiBold, and Bold. Local font setup is documented in [README.md](README.md). Builds without the font files use Helvetica Neue.
 - [x] Keep Settings focused on supported controls and local information. Persist the audio-quality, renderer, audio-metadata, and collection-visibility preferences, and expose audio-cache controls and system output information.

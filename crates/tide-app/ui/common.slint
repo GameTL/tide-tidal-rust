@@ -162,6 +162,9 @@ export global Theme {
 }
 
 export global App {
+    in property <bool> native-menu: Keys.mac;
+    out property <length> desktop-menu-height: native-menu ? 0px : 40px;
+    in-out property <bool> command-menu-open: false;
     in property <int> zoom-percent: 100;
     out property <float> zoom-factor: zoom-percent / 100.0;
     callback zoom-in();
@@ -843,6 +846,10 @@ export global App {
     callback logout();
     callback drag-window();
     callback minimize();
+    callback toggle-maximize();
+    // Windows/Linux draw no system frame: TIDE's edges resize the window
+    // ("n", "ne", "e", "se", "s", "sw", "w", "nw").
+    callback resize-window(string);
     callback close-window();
     callback open-help();
     // Ask for artwork of home section `index`, cards [from, upto).
@@ -898,6 +905,7 @@ export component EditableInput inherits TextInput {
     property <int> click-seq: App.click-seq;
     changed click-seq => {
         if self.has-focus
+            && !(App.desktop-menu-height > 0px && App.click-y < App.desktop-menu-height)
             && !(App.click-x >= self.absolute-position.x && App.click-x < self.absolute-position.x + self.width
                 && App.click-y >= self.absolute-position.y && App.click-y < self.absolute-position.y + self.height) {
             self.clear-focus();
@@ -984,10 +992,11 @@ export component MenuRow inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> chevron: false;
     in property <bool> enabled: true;
+    in property <bool> selected: false;
     callback activated();
     height: 44px;
     border-radius: 8px;
-    background: ta.has-hover && enabled ? #3d3d3d : transparent;
+    background: (ta.has-hover || selected) && enabled ? #3d3d3d : transparent;
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;

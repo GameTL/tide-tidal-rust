@@ -339,7 +339,7 @@ export component ContextMenu inherits Rectangle {
 
     menu := Surface {
         x: clamp(App.menu-x, root.margin, root.width - self.width - root.margin);
-        y: clamp(App.menu-y, root.margin, root.height - self.height - root.margin);
+        y: clamp(App.menu-y - root.absolute-position.y, root.margin, root.height - self.height - root.margin);
         width: min(300px, root.width - 2 * root.margin);
         height: root.head-h + root.items.length * root.row-h + 10px;
         accessible-role: groupbox;
