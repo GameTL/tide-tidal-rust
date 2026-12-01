@@ -12,8 +12,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let family = if let Some(dir) = font_dir {
         let dir = fs::canonicalize(dir)?;
         println!("cargo:rerun-if-changed={}", dir.display());
+        // Prefer the Windows client's TrueType faces off macOS when supplied.
+        let extensions = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            ["otf", "ttf"]
+        } else {
+            ["ttf", "otf"]
+        };
         for face in ["Light", "Regular", "Medium", "DemiBold", "Bold"] {
-            let path = ["otf", "ttf"]
+            let path = extensions
                 .iter()
                 .map(|ext| dir.join(format!("Nationale-{face}.{ext}")))
                 .find(|path| path.is_file())
