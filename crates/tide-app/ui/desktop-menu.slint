@@ -1,0 +1,260 @@
+import { ScrollView } from "std-widgets.slint";
+import { App, Theme, MenuRow, DragArea, Icon } from "common.slint";
+
+struct CommandItem { label: string, hint: string, action: string, available: bool }
+
+// Windows/Linux counterpart of the native macOS menu. PopupWindow restores
+// the previous text-field focus before Edit commands are dispatched.
+export component DesktopMenu inherits Rectangle {
+    in property <length> available-height: 568px;
+    y: 0px;
+    height: App.desktop-menu-height;
+    background: Theme.bg;
+    property <int> category: 0;
+    property <int> selected: 0;
+    property <bool> open: popup.is-open;
+    changed open => { App.command-menu-open = root.open; }
+    property <[CommandItem]> items: root.category == 0 ? [
+        { label: "Close Window", hint: "Ctrl+W", action: "close", available: true },
+    ] : root.category == 1 ? [
+        { label: "Undo", hint: "Ctrl+Z", action: "undo", available: true },
+        { label: "Redo", hint: "Ctrl+Shift+Z", action: "redo", available: true },
+        { label: "Cut", hint: "Ctrl+X", action: "cut", available: true },
+        { label: "Copy", hint: "Ctrl+C", action: "copy", available: true },
+        { label: "Paste", hint: "Ctrl+V", action: "paste", available: true },
+        { label: "Select All", hint: "Ctrl+A", action: "select-all", available: true },
+    ] : root.category == 2 ? [
+        { label: "Play/Pause", hint: "Ctrl+P", action: "play", available: true },
+        { label: "Next", hint: "Ctrl+→", action: "next", available: true },
+        { label: "Previous", hint: "Ctrl+←", action: "previous", available: true },
+        { label: "Shuffle", hint: "Ctrl+S", action: "shuffle", available: true },
+        { label: "Repeat", hint: "Ctrl+R", action: "repeat", available: true },
+    ] : root.category == 3 ? [
+        { label: "Zoom In", hint: "Ctrl+=", action: "zoom-in", available: App.zoom-percent < 200 },
+        { label: "Zoom Out", hint: "Ctrl+−", action: "zoom-out", available: App.zoom-percent > 50 },
+        { label: "Actual Size (100%)", hint: "Ctrl+0", action: "zoom-reset", available: App.zoom-percent != 100 },
+        { label: "Settings…", hint: "Ctrl+,", action: "settings", available: true },
+        { label: "Check for Updates…", hint: "", action: "updates", available: true },
+        { label: "Now Playing", hint: "Ctrl+L", action: "now-playing", available: App.has-track && App.create-kind == "" },
+    ] : root.category == 4 ? [
+        { label: "Back", hint: "Ctrl+[", action: "back", available: App.can-go-back },
+        { label: "Forward", hint: "Ctrl+]", action: "forward", available: App.can-go-forward },
+        { label: "Search", hint: "Ctrl+F", action: "focus-search", available: App.logged-in },
+        { label: "Filter", hint: "/", action: "page-key:/", available: App.logged-in },
+        { label: "Music", hint: "Esc", action: "escape-home", available: App.logged-in },
+        { label: "Explore", hint: "E", action: "page-key:explore", available: App.logged-in },
+        { label: "Feed", hint: "F", action: "page-key:feed", available: App.logged-in },
+        { label: "Mixes", hint: "M", action: "page-key:mixes", available: App.logged-in },
+        { label: "Playlists", hint: "P", action: "page-key:playlists", available: App.logged-in },
+        { label: "Albums", hint: "A", action: "page-key:albums", available: App.logged-in },
+        { label: "Tracks", hint: "T", action: "page-key:tracks", available: App.logged-in },
+        { label: "Videos", hint: "V", action: "page-key:videos", available: App.logged-in },
+        { label: "Profiles", hint: "O", action: "page-key:profiles", available: App.logged-in },
+        { label: "Save for Later", hint: "", action: "later", available: App.logged-in },
+    ] : root.category == 5 ? [
+        { label: "Minimize", hint: "Ctrl+M", action: "minimize", available: true },
+    ] : [
+        { label: "TIDAL Help", hint: "", action: "help", available: true },
+    ];
+
+    function move-selection(delta: int) {
+        root.selected = mod(root.selected + delta + root.items.length, root.items.length);
+        if (!root.items[root.selected].available) {
+            root.selected = mod(root.selected + delta + root.items.length, root.items.length);
+        }
+        if (!root.items[root.selected].available) {
+            root.selected = mod(root.selected + delta + root.items.length, root.items.length);
+        }
+    }
+    function pick-category(index: int) {
+        root.category = index;
+        root.selected = -1;
+        root.move-selection(1);
+    }
+    function show-category(index: int) {
+        if (root.open && root.category == index) { popup.close(); }
+        else {
+            root.pick-category(index);
+            popup.show();
+        }
+    }
+    function activate(index: int) {
+        if (!root.items[index].available) { return; }
+        // Capture before close restores keyboard focus and invalidates bindings.
+        action = root.items[index].action;
+        popup.close();
+        if (action == "close") { App.close-window(); }
+        else if (action == "undo" || action == "redo" || action == "cut" || action == "copy" || action == "paste" || action == "select-all") { App.edit(action); }
+        else if (action == "play") { App.toggle-play(); }
+        else if (action == "next") { App.next(); }
+        else if (action == "previous") { App.prev(); }
+        else if (action == "shuffle") { App.toggle-shuffle(); }
+        else if (action == "repeat") { App.cycle-repeat(); }
+        else if (action == "zoom-in") { App.zoom-in(); }
+        else if (action == "zoom-out") { App.zoom-out(); }
+        else if (action == "zoom-reset") { App.reset-zoom(); }
+        else if (action == "updates") { App.check-for-updates(); }
+        else if (action == "now-playing") { App.open-now-playing(); }
+        else if (action == "back") { App.back(); }
+        else if (action == "forward") { App.forward(); }
+        else if (action == "minimize") { App.minimize(); }
+        else if (action == "help") { App.open-help(); }
+        else { App.navigate(action); }
+    }
+    property <string> action;
+
+    DragArea { }
+    // The menu bar itself: logo + File … Help in a capsule at the top centre,
+    // the size of the Now Playing tab capsule's little sibling (256 × 28).
+    capsule := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 256px;
+        height: 28px;
+        border-radius: 14px;
+        background: #ffffff14;
+        border-width: 1px;
+        border-color: #ffffff1c;
+        HorizontalLayout {
+            padding: 3px;
+            Rectangle {
+                width: 28px;
+                accessible-role: button;
+                accessible-label: "TIDE menu";
+                accessible-action-default => { root.show-category(0); }
+                TouchArea { mouse-cursor: pointer; clicked => { root.show-category(0); } }
+                Icon { source: @image-url("icons/wave.svg"); size: 18px; tint: Theme.text; }
+            }
+            for tab[i] in [
+                { label: "File", width: 28 }, { label: "Edit", width: 28 },
+                { label: "Play", width: 32 }, { label: "View", width: 30 },
+                { label: "Go", width: 24 }, { label: "Window", width: 48 },
+                { label: "Help", width: 32 }
+            ]: Rectangle {
+                width: tab.width * 1px;
+                border-radius: 11px;
+                property <bool> active: root.open && root.category == i;
+                background: self.active ? Theme.text : area.has-hover ? #ffffff1f : transparent;
+                accessible-role: button;
+                accessible-label: tab.label;
+                accessible-checked: self.active;
+                accessible-action-default => { root.show-category(i); }
+                FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space || event.text == Key.DownArrow) {
+                            root.show-category(i);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+                area := TouchArea { mouse-cursor: pointer; clicked => { root.show-category(i); } }
+                Text {
+                    text: tab.label;
+                    font-size: 11px;
+                    font-weight: Theme.demibold;
+                    color: parent.active ? #1d1d1f : Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // Caption buttons: the window has no system title bar on Windows/Linux.
+    HorizontalLayout {
+        x: root.width - self.width;
+        width: 3 * 46px;
+        height: root.height;
+        for caption-name[i] in ["Minimize", "Maximize", "Close"]: Rectangle {
+            width: 46px;
+            background: !caption.has-hover ? transparent : i == 2 ? #c42b1c : #ffffff14;
+            accessible-role: button;
+            accessible-label: caption-name;
+            accessible-action-default => {
+                if (i == 0) { App.minimize(); } else if (i == 1) { App.toggle-maximize(); } else { App.close-window(); }
+            }
+            caption := TouchArea {
+                clicked => {
+                    if (i == 0) { App.minimize(); } else if (i == 1) { App.toggle-maximize(); } else { App.close-window(); }
+                }
+            }
+            if i == 0: Rectangle { width: 10px; height: 1px; background: Theme.text; }
+            if i == 1: Rectangle { width: 10px; height: 10px; border-width: 1px; border-color: Theme.text; }
+            if i == 2: Icon { source: @image-url("icons/x.svg"); size: 14px; tint: Theme.text; }
+        }
+    }
+
+    // The open menu drops straight down from the bar.
+    popup := PopupWindow {
+        width: min(320px, root.width - 16px);
+        x: clamp(capsule.x + (capsule.width - self.width) / 2, 8px, root.width - self.width - 8px);
+        y: capsule.y + capsule.height + 6px;
+        height: min(root.available-height - self.y, root.items.length * 36px + 16px);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #2d2d2d;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: #ffffff1c;
+            menu-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) { popup.close(); return accept; }
+                    if (event.text == Key.DownArrow) { root.move-selection(1); return accept; }
+                    if (event.text == Key.UpArrow) { root.move-selection(-1); return accept; }
+                    if (event.text == Key.LeftArrow) { root.pick-category(mod(root.category + 6, 7)); return accept; }
+                    if (event.text == Key.RightArrow) { root.pick-category(mod(root.category + 1, 7)); return accept; }
+                    if (event.text == Key.Return || event.text == Key.Space) { root.activate(root.selected); return accept; }
+                    return reject;
+                }
+                ScrollView {
+                    x: 8px;
+                    y: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height - 16px;
+                    content-y: -clamp(root.selected * 36px - self.height + 36px, 0px, max(0px, self.content-height - self.height));
+                    VerticalLayout {
+                        for item[i] in root.items: MenuRow {
+                            height: 36px;
+                            label: item.label;
+                            hint: item.hint;
+                            enabled: item.available;
+                            selected: i == root.selected;
+                            accessible-role: button;
+                            accessible-label: item.label;
+                            accessible-enabled: item.available;
+                            accessible-action-default => { root.activate(i); }
+                            activated => { root.activate(i); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Resize handles along the frameless window's edges (Windows/Linux).
+export component WindowEdges inherits Rectangle {
+    property <length> t: 5px;
+    for edge in [
+        { name: "n", x: 1, y: 0, w: 1, h: 0 }, { name: "s", x: 1, y: 2, w: 1, h: 0 },
+        { name: "w", x: 0, y: 1, w: 0, h: 1 }, { name: "e", x: 2, y: 1, w: 0, h: 1 },
+        { name: "nw", x: 0, y: 0, w: 0, h: 0 }, { name: "ne", x: 2, y: 0, w: 0, h: 0 },
+        { name: "sw", x: 0, y: 2, w: 0, h: 0 }, { name: "se", x: 2, y: 2, w: 0, h: 0 },
+    ]: TouchArea {
+        // Along an axis: 0 = the near edge, 1 = the span between, 2 = the far edge.
+        x: edge.x == 0 ? 0px : edge.x == 1 ? root.t : root.width - root.t;
+        y: edge.y == 0 ? 0px : edge.y == 1 ? root.t : root.height - root.t;
+        width: edge.w == 1 ? root.width - 2 * root.t : root.t;
+        height: edge.h == 1 ? root.height - 2 * root.t : root.t;
+        mouse-cursor: edge.name == "n" || edge.name == "s" ? MouseCursor.ns-resize
+            : edge.name == "e" || edge.name == "w" ? MouseCursor.ew-resize
+            : edge.name == "nw" || edge.name == "se" ? MouseCursor.nwse-resize : MouseCursor.nesw-resize;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                App.resize-window(edge.name);
+            }
+        }
+    }
+}

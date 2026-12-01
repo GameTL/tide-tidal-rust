@@ -38,6 +38,48 @@ pub fn configure_backend() {
         // After the winit backend is loaded so QuartzCore (CADisplayLink) exists.
         install_max_refresh_rate();
     }
+    // Windows and Linux: no system title bar or window name. TIDE's own
+    // menu bar (desktop-menu.slint) carries the caption buttons and moves,
+    // maximizes and resizes the window.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let selected = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_window_attributes_hook(|attrs| {
+                #[cfg(windows)]
+                let attrs = {
+                    use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+                    attrs.with_undecorated_shadow(true)
+                };
+                attrs.with_decorations(false)
+            })
+            .select();
+        if let Err(e) = selected {
+            tracing::warn!("Falling back to the default window chrome: {e}");
+        }
+    }
+}
+
+/// Start a system resize from one of TIDE's window edges (Windows/Linux, where
+/// the window has no system frame).
+pub fn resize_window(win: &MainWindow, edge: &str) {
+    use slint::winit_030::winit::window::ResizeDirection as D;
+    let direction = match edge {
+        "n" => D::North,
+        "ne" => D::NorthEast,
+        "e" => D::East,
+        "se" => D::SouthEast,
+        "s" => D::South,
+        "sw" => D::SouthWest,
+        "w" => D::West,
+        "nw" => D::NorthWest,
+        _ => return,
+    };
+    win.window().with_winit_window(|w| {
+        if !w.is_maximized() {
+            let _ = w.drag_resize_window(direction);
+        }
+    });
 }
 
 /// The renderer can draw the player bar as glass (Skia; `TIDE_GLASS=0` turns

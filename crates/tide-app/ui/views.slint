@@ -1599,7 +1599,11 @@ export component TracksView inherits Rectangle {
     // Ends before the row's More and heart buttons.
     property <length> x-bpm: wide ? w * 0.891 : w - 128px;
     // Hand-rolled virtualisation so the header scrolls with the rows.
-    property <int> first: max(0, floor((-sv.content-y - header-h) / row-h));
+    // A viewport binding dirties row textures on every pixel, even when its
+    // rounded value stays the same. Commit only actual row-boundary changes.
+    property <int> first: 0;
+    property <int> scroll-first: max(0, floor((-sv.content-y - header-h) / row-h));
+    changed scroll-first => { root.first = root.scroll-first; }
     property <int> visible-rows: ceil(self.height / row-h) + 2;
     // The part of the page above the player bar (the page runs under a glass bar).
     property <length> view-h: self.height - App.bar-inset;
@@ -1625,7 +1629,7 @@ export component TracksView inherits Rectangle {
     changed reveal-request => { root.reveal-track(); }
     changed height => { root.reveal-track(); }
     changed header-h => { root.reveal-track(); }
-    init => { root.reveal-track(); }
+    init => { root.first = root.scroll-first; root.reveal-track(); }
     changed first => {
         App.rows-visible(first, visible-rows);
     }
@@ -2264,18 +2268,24 @@ export component TracksView inherits Rectangle {
             }
         }
 
-        for i in root.visible-rows: Rectangle {
+        // Recycle just the departing row; the other slots retain their textures.
+        for i in root.visible-rows: row := Rectangle {
+            property <int> wanted-index: root.first
+                + mod(i - mod(root.first, root.visible-rows) + root.visible-rows, root.visible-rows);
+            property <int> track-index: 0;
+            changed wanted-index => { row.track-index = row.wanted-index; }
+            init => { row.track-index = row.wanted-index; }
             x: pad;
-            y: header-h + (first + i) * row-h;
+            y: header-h + row.track-index * row-h;
             width: w;
             height: row-h;
             background: transparent;
-            visible: first + i < row-count;
-            if first + i < App.tracks.length: TrackRow {
+            visible: row.track-index < row-count;
+            if row.track-index < App.tracks.length: TrackRow {
                 width: parent.width;
-                track: App.tracks[first + i];
-                index: first + i;
-                spotlight: first + i == App.pick-index && root.picking;
+                track: App.tracks[row.track-index];
+                index: row.track-index;
+                spotlight: row.track-index == App.pick-index && root.picking;
                 album-page: root.album-page;
                 artist-page: root.artist-page;
                 show-bpm: root.show-bpm;
@@ -2290,7 +2300,7 @@ export component TracksView inherits Rectangle {
                 x-time: root.x-time;
                 x-bpm: root.x-bpm;
             }
-            if root.track-placeholders && first + i >= App.tracks.length: TrackPlaceholder {
+            if root.track-placeholders && row.track-index >= App.tracks.length: TrackPlaceholder {
                 width: parent.width;
                 x-artist: root.x-artist;
                 x-album: root.show-album ? root.x-album : root.x-time;

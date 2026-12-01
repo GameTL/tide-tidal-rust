@@ -1877,6 +1877,7 @@ pub fn space_toggles_play(pressed: bool, repeat: bool) -> bool {
     let app = ui.app();
     if !app.get_logged_in()
         || app.get_menu_open()
+        || app.get_command_menu_open()
         || app.get_track_sort_focused()
         || !app.get_create_kind().is_empty()
         || ui.win.get_typing()
@@ -1899,6 +1900,7 @@ pub fn now_playing_arrow(delta: i32, pressed: bool, repeat: bool) -> bool {
         || !app.get_show_now_playing()
         || app.get_video_open()
         || app.get_menu_open()
+        || app.get_command_menu_open()
         || app.get_menu_trigger_focused()
         || app.get_debug_open()
         || !app.get_create_kind().is_empty()
@@ -1968,6 +1970,7 @@ pub fn nav_shortcut(text: &str, pressed: bool, repeat: bool) -> bool {
     let app = ui.app();
     if !app.get_logged_in()
         || app.get_menu_open()
+        || app.get_command_menu_open()
         || !app.get_create_kind().is_empty()
         || app.get_video_open()
         || ui.win.get_typing()
@@ -3548,6 +3551,13 @@ impl Ui {
         bind!(on_logout, |ui| ui.logout());
         bind!(on_drag_window, |ui| crate::platform::drag_window(&ui.win));
         bind!(on_minimize, |ui| ui.win.window().set_minimized(true));
+        bind!(on_toggle_maximize, |ui| {
+            let w = ui.win.window();
+            w.set_maximized(!w.is_maximized());
+        });
+        bind!(on_resize_window, |ui, edge| {
+            crate::platform::resize_window(&ui.win, &edge)
+        });
         bind!(on_close_window, |ui| ui.close_window());
         bind!(on_check_for_updates, |ui| ui.check_for_updates());
         bind!(on_update_now, |ui| crate::update::install_now(&ui));

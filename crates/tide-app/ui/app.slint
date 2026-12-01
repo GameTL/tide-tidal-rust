@@ -8,11 +8,14 @@ import { SettingsView } from "settings.slint";
 import { DspView } from "dsp.slint";
 import { ContextMenu } from "context-menu.slint";
 import { Typography } from "@typography";
+import { DesktopMenu, WindowEdges } from "desktop-menu.slint";
 
 export { App, Theme, TrackData, TrackSortColumn, CardData, SectionData, LyricLine, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption }
 
 export component MainWindow inherits Window {
     title: "TIDE";
+    // Windows/Linux: no system title bar; the desktop menu bar is the caption.
+    no-frame: !App.native-menu;
     // As narrow as a phone (the official client goes this thin too), and
     // never below 320 logical pixels: zoomed in, the window grows instead of
     // the layout getting narrower than the phone layout is drawn for. The
@@ -30,7 +33,7 @@ export component MainWindow inherits Window {
     // The single-key page shortcuts (Navigation menu, and
     // platform::configure_input off the native menu) stay out of text fields,
     // menus, dialogs and the video player.
-    property <bool> page-keys: App.logged-in && !App.menu-open && App.create-kind == "" && !App.video-open && !TextInputInterface.text-input-focused;
+    property <bool> page-keys: App.logged-in && !App.menu-open && !App.command-menu-open && App.create-kind == "" && !App.video-open && !TextInputInterface.text-input-focused;
 
     // The arrangement follows the width (see App.compact-layout).
     init => {
@@ -46,6 +49,8 @@ export component MainWindow inherits Window {
     // Native macOS menu bar. Hide (⌘H), Hide Others and Quit (⌘Q) come from
     // the standard application menu that Slint adds automatically.
     MenuBar {
+        // Keep its shortcut registry on every platform; only macOS draws it.
+        visible: App.native-menu;
         Menu {
             title: "File";
             MenuItem { title: "Close Window"; shortcut: @keys(Control + W); activated => { App.close-window(); } }
@@ -147,7 +152,7 @@ export component MainWindow inherits Window {
             MenuItem {
                 title: "Now Playing";
                 shortcut: @keys(Return);
-                enabled: App.has-track && !App.video-open && !App.show-now-playing && !App.menu-open && !App.menu-trigger-focused && !App.track-sort-focused && App.create-kind == "" && !TextInputInterface.text-input-focused;
+                enabled: App.has-track && !App.video-open && !App.show-now-playing && !App.menu-open && !App.command-menu-open && !App.menu-trigger-focused && !App.track-sort-focused && App.create-kind == "" && !TextInputInterface.text-input-focused;
                 activated => { App.open-now-playing(); }
             }
             MenuItem {
@@ -192,6 +197,7 @@ export component MainWindow inherits Window {
             MenuItem {
                 title: "Music";
                 shortcut: @keys(Escape);
+                enabled: !App.command-menu-open;
                 activated => {
                     if (App.drag-active) { App.drag-cancel(); }
                     else if (App.create-kind != "") { App.create-kind = ""; }
@@ -271,229 +277,235 @@ export component MainWindow inherits Window {
         }
     }
 
-    if !App.logged-in: LoginView { }
-    if App.logged-in: logged-in-root := FocusScope {
-        width: 100%;
-        height: 100%;
+    content := Rectangle {
+        y: App.desktop-menu-height;
+        height: parent.height - self.y;
+        if !App.logged-in: LoginView { }
+        if App.logged-in: logged-in-root := FocusScope {
+            width: 100%;
+            height: 100%;
 
-        // KeyBinding only participates along the keyboard focus path. Give
-        // playback shortcuts a target before the first click after launch/login.
-        init => { self.focus(); }
+            // KeyBinding only participates along the keyboard focus path. Give
+            // playback shortcuts a target before the first click after launch/login.
+            init => { self.focus(); }
 
-        // The app takes Space in platform::configure_input, before Slint
-        // routes it, so it works when nothing has focus. This binding covers
-        // windows without that hook.
-        KeyBinding {
-            enabled: !App.menu-open && !App.track-sort-focused && App.create-kind == "" && !TextInputInterface.text-input-focused;
-            keys: @keys(" ");
-            activated => {
-                App.toggle-play();
-            }
-        }
-
-        KeyBinding {
-            enabled: !App.menu-open && App.create-kind == "";
-            keys: @keys(Control + Y);
-            activated => {
-                App.edit("redo");
-            }
-        }
-
-        VerticalLayout {
-        HorizontalLayout {
-            // Phone layout: the tab bar (PhoneDock) stands in for it.
-            if !App.phone-layout: Sidebar { }
-
-            Rectangle {
-                background: Theme.bg;
-                clip: true;
-
-                // Where the page pane sits in the window, for the snapshots
-                // that back/forward transitions are drawn from.
-                property <length> pane-x: self.absolute-position.x;
-                property <length> pane-y: self.absolute-position.y;
-                property <length> pane-w: self.width;
-                property <length> pane-h: self.height;
-                init => {
-                    App.pane-x = self.pane-x;
-                    App.pane-y = self.pane-y;
-                    App.pane-width = self.pane-w;
-                    App.pane-height = self.pane-h;
+            // The app takes Space in platform::configure_input, before Slint
+            // routes it, so it works when nothing has focus. This binding covers
+            // windows without that hook.
+            KeyBinding {
+                enabled: !App.menu-open && !App.command-menu-open && !App.track-sort-focused && App.create-kind == "" && !TextInputInterface.text-input-focused;
+                keys: @keys(" ");
+                activated => {
+                    App.toggle-play();
                 }
-                changed pane-x => { App.pane-x = self.pane-x; }
-                changed pane-y => { App.pane-y = self.pane-y; }
-                changed pane-w => { App.pane-width = self.pane-w; }
-                changed pane-h => { App.pane-height = self.pane-h; }
+            }
 
-                // With a glass player bar the pane (and so each page) runs
-                // under the bar by App.bar-inset; the pages pad their
-                // scrolling content by the same amount.
+            KeyBinding {
+                enabled: !App.menu-open && App.create-kind == "";
+                keys: @keys(Control + Y);
+                activated => {
+                    App.edit("redo");
+                }
+            }
+
+            VerticalLayout {
+            HorizontalLayout {
+                // Phone layout: the tab bar (PhoneDock) stands in for it.
+                if !App.phone-layout: Sidebar { }
+
                 Rectangle {
-                    y: App.view == "album" || App.view == "artist" ? 0px : 64px;
-                    height: parent.height - self.y;
-                    if App.view == "home": HomeView { }
-                    if App.view == "tracks" || App.view == "detail" || App.view == "album" || App.view == "artist" || App.view == "search" || App.view == "queue": TracksView { }
-                    if App.view == "grid": GridView { }
-                    if App.view == "modules": ModulesPage { }
-                    if App.view == "feed": FeedView { }
-                    if App.view == "stub": StubView { }
-                    if App.view == "collection": CollectionView { }
-                    if App.view == "settings": SettingsView { }
-                    if App.view == "dsp": DspView { }
-                }
+                    background: Theme.bg;
+                    clip: true;
 
-                // Back / forward transition. Two panes drawn from page
-                // snapshots: the top one slides sideways with the swipe, the
-                // one underneath grows from 75% and fades in from dark. Only
-                // position, size and opacity change; the bars stay still.
-                if App.nav-active: Rectangle {
-                    background: black;
-                    opacity: App.nav-fade;
-                    // Clicks do not reach the page while it is covered.
-                    TouchArea { }
+                    // Where the page pane sits in the window, for the snapshots
+                    // that back/forward transitions are drawn from.
+                    property <length> pane-x: self.absolute-position.x;
+                    property <length> pane-y: self.absolute-position.y;
+                    property <length> pane-w: self.width;
+                    property <length> pane-h: self.height;
+                    init => {
+                        App.pane-x = self.pane-x;
+                        App.pane-y = self.pane-y;
+                        App.pane-width = self.pane-w;
+                        App.pane-height = self.pane-h;
+                    }
+                    changed pane-x => { App.pane-x = self.pane-x; }
+                    changed pane-y => { App.pane-y = self.pane-y; }
+                    changed pane-w => { App.pane-width = self.pane-w; }
+                    changed pane-h => { App.pane-height = self.pane-h; }
 
+                    // With a glass player bar the pane (and so each page) runs
+                    // under the bar by App.bar-inset; the pages pad their
+                    // scrolling content by the same amount.
                     Rectangle {
-                        property <float> grow: 0.75 + 0.25 * App.nav-reveal;
-                        width: parent.width * self.grow;
-                        height: parent.height * self.grow;
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        opacity: App.nav-reveal;
-                        background: Theme.bg;
-                        if App.nav-has-under: Image {
-                            width: 100%;
-                            height: 100%;
-                            source: App.nav-under;
-                            image-fit: fill;
+                        y: App.view == "album" || App.view == "artist" ? 0px : 64px;
+                        height: parent.height - self.y;
+                        if App.view == "home": HomeView { }
+                        if App.view == "tracks" || App.view == "detail" || App.view == "album" || App.view == "artist" || App.view == "search" || App.view == "queue": TracksView { }
+                        if App.view == "grid": GridView { }
+                        if App.view == "modules": ModulesPage { }
+                        if App.view == "feed": FeedView { }
+                        if App.view == "stub": StubView { }
+                        if App.view == "collection": CollectionView { }
+                        if App.view == "settings": SettingsView { }
+                        if App.view == "dsp": DspView { }
+                    }
+
+                    // Back / forward transition. Two panes drawn from page
+                    // snapshots: the top one slides sideways with the swipe, the
+                    // one underneath grows from 75% and fades in from dark. Only
+                    // position, size and opacity change; the bars stay still.
+                    if App.nav-active: Rectangle {
+                        background: black;
+                        opacity: App.nav-fade;
+                        // Clicks do not reach the page while it is covered.
+                        TouchArea { }
+
+                        Rectangle {
+                            property <float> grow: 0.75 + 0.25 * App.nav-reveal;
+                            width: parent.width * self.grow;
+                            height: parent.height * self.grow;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            opacity: App.nav-reveal;
+                            background: Theme.bg;
+                            if App.nav-has-under: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: App.nav-under;
+                                image-fit: fill;
+                            }
+                        }
+
+                        // Soft edge shadow so the top pane reads as sitting above.
+                        Rectangle {
+                            x: top-pane.x - self.width;
+                            width: 28px;
+                            opacity: 1 - App.nav-reveal;
+                            background: @linear-gradient(90deg, #00000000 0%, #00000080 100%);
+                        }
+
+                        top-pane := Rectangle {
+                            x: parent.width * App.nav-reveal;
+                            width: parent.width;
+                            background: Theme.bg;
+                            if App.nav-has-over: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: App.nav-over;
+                                image-fit: fill;
+                            }
                         }
                     }
 
-                    // Soft edge shadow so the top pane reads as sitting above.
-                    Rectangle {
-                        x: top-pane.x - self.width;
-                        width: 28px;
-                        opacity: 1 - App.nav-reveal;
-                        background: @linear-gradient(90deg, #00000000 0%, #00000080 100%);
+                    TopBar {
+                        y: 0;
+                        // Left out of page snapshots: it never moves with a pane.
+                        visible: !App.capturing;
                     }
 
-                    top-pane := Rectangle {
-                        x: parent.width * App.nav-reveal;
-                        width: parent.width;
-                        background: Theme.bg;
-                        if App.nav-has-over: Image {
-                            width: 100%;
-                            height: 100%;
-                            source: App.nav-over;
-                            image-fit: fill;
-                        }
-                    }
                 }
-
-                TopBar {
-                    y: 0;
-                    // Left out of page snapshots: it never moves with a pane.
-                    visible: !App.capturing;
-                }
-
             }
-        }
 
-        // The player bar's place when pages do not run beneath it.
-        Rectangle { height: App.dock-height - App.bar-inset; }
-        }
+            // The player bar's place when pages do not run beneath it.
+            Rectangle { height: App.dock-height - App.bar-inset; }
+            }
 
-        if !App.phone-layout: PlayerBar {
-            y: parent.height - self.height;
-            width: parent.width;
-            // Glass: a page snapshot holds what is under the bar, not the bar.
-            visible: !(App.capturing && App.glass);
-        }
-        if App.phone-layout: PhoneDock {
-            y: parent.height - self.height;
-            width: parent.width;
-            visible: !(App.capturing && App.glass);
-        }
-
-        // Keep the artwork mounted so expansion and collapse use one surface.
-        if App.has-track && !App.video-active: NowPlayingView {
-            visible: !App.capturing;
-            width: parent.width;
-            height: parent.height;
-            PlayerBar {
+            if !App.phone-layout: PlayerBar {
                 y: parent.height - self.height;
-                overlay: true;
-                opacity: parent.expansion;
-                cache-rendering-hint: parent.expansion > 0 && parent.expansion < 1;
-                visible: parent.presenting;
+                width: parent.width;
+                // Glass: a page snapshot holds what is under the bar, not the bar.
+                visible: !(App.capturing && App.glass);
             }
-        }
-        // Keep one live surface mounted: it grows from the player-bar thumbnail
-        // and returns to that same slot without replacing or freezing the frame.
-        if App.video-active: VideoView {
-            visible: !App.capturing;
-            x: 16px * (1 - self.expansion);
-            y: (parent.height - App.dock-height + App.video-slot-top) * (1 - self.expansion);
-            width: App.video-slot-w + (parent.width - App.video-slot-w) * self.expansion;
-            height: App.video-slot-h + (parent.height - App.video-slot-h) * self.expansion;
-        }
-        // One shared panel above both the page and the video surface.
-        if App.debug-open && !App.capturing: DebugPanel {
-            x: parent.width - 13px - self.width;
-            y: 58px;
-            limit: parent.height - 58px - 12px;
-            room: parent.width - 26px;
-        }
-        if App.menu-open && !App.capturing: ContextMenu {
-            width: parent.width;
-            height: parent.height;
-        }
-        // A track being dragged to a playlist: the playlists stand in for the
-        // sidebar until the button is let go.
-        if App.drag-active && !App.capturing: Rectangle {
-            width: parent.width;
-            height: parent.height;
-            // The area the drag started on holds the pointer until release.
-            // Events arriving here mean it is gone (its row was replaced):
-            // the drag is over.
-            TouchArea {
-                pointer-event(e) => {
-                    if (e.kind == PointerEventKind.move || e.kind == PointerEventKind.down) {
-                        App.drag-cancel();
-                    }
+            if App.phone-layout: PhoneDock {
+                y: parent.height - self.height;
+                width: parent.width;
+                visible: !(App.capturing && App.glass);
+            }
+
+            // Keep the artwork mounted so expansion and collapse use one surface.
+            if App.has-track && !App.video-active: NowPlayingView {
+                visible: !App.capturing;
+                width: parent.width;
+                height: parent.height;
+                PlayerBar {
+                    y: parent.height - self.height;
+                    overlay: true;
+                    opacity: parent.expansion;
+                    cache-rendering-hint: parent.expansion > 0 && parent.expansion < 1;
+                    visible: parent.presenting;
                 }
             }
-            PlaylistDrop {
-                x: 0px;
-                y: 0px;
-                height: parent.height - App.dock-height;
+            // Keep one live surface mounted: it grows from the player-bar thumbnail
+            // and returns to that same slot without replacing or freezing the frame.
+            if App.video-active: VideoView {
+                visible: !App.capturing;
+                x: 16px * (1 - self.expansion);
+                y: (parent.height - App.dock-height + App.video-slot-top) * (1 - self.expansion);
+                width: App.video-slot-w + (parent.width - App.video-slot-w) * self.expansion;
+                height: App.video-slot-h + (parent.height - App.video-slot-h) * self.expansion;
             }
-            DragChip {
-                x: clamp(App.drag-x + 14px, 8px, max(8px, parent.width - self.width - 8px));
-                y: clamp(App.drag-y + 12px, 8px, max(8px, parent.height - self.height - 8px));
+            // One shared panel above both the page and the video surface.
+            if App.debug-open && !App.capturing: DebugPanel {
+                x: parent.width - 13px - self.width;
+                y: 58px;
+                limit: parent.height - 58px - 12px;
+                room: parent.width - 26px;
+            }
+            if App.menu-open && !App.capturing: ContextMenu {
+                width: parent.width;
+                height: parent.height;
+            }
+            // A track being dragged to a playlist: the playlists stand in for the
+            // sidebar until the button is let go.
+            if App.drag-active && !App.capturing: Rectangle {
+                width: parent.width;
+                height: parent.height;
+                // The area the drag started on holds the pointer until release.
+                // Events arriving here mean it is gone (its row was replaced):
+                // the drag is over.
+                TouchArea {
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.move || e.kind == PointerEventKind.down) {
+                            App.drag-cancel();
+                        }
+                    }
+                }
+                PlaylistDrop {
+                    x: 0px;
+                    y: 0px;
+                    height: parent.height - App.dock-height;
+                }
+                DragChip {
+                    x: clamp(App.drag-x + 14px, 8px, max(8px, parent.width - self.width - 8px));
+                    y: clamp(App.drag-y - content.absolute-position.y + 12px, 8px, max(8px, parent.height - self.height - 8px));
+                }
             }
         }
-    }
 
-    if App.create-kind != "" && App.create-kind != "edit-playlist" && !App.capturing: CreateDialog {
-        width: parent.width;
-        height: parent.height;
-    }
-    if App.create-kind == "edit-playlist" && !App.capturing: EditPlaylistDialog {
-        width: parent.width;
-        height: parent.height;
-    }
+        if App.create-kind != "" && App.create-kind != "edit-playlist" && !App.capturing: CreateDialog {
+            width: parent.width;
+            height: parent.height;
+        }
+        if App.create-kind == "edit-playlist" && !App.capturing: EditPlaylistDialog {
+            width: parent.width;
+            height: parent.height;
+        }
 
-    // The update toast sits above the player bar; an alert stacks above it.
-    if App.update-state != "" && !App.capturing: UpdateToast {
-        width: min(520px, parent.width - 32px);
-        x: (parent.width - self.width) / 2;
-        y: parent.height - App.dock-height - 16px - self.height;
-    }
+        // The update toast sits above the player bar; an alert stacks above it.
+        if App.update-state != "" && !App.capturing: UpdateToast {
+            width: min(520px, parent.width - 32px);
+            x: (parent.width - self.width) / 2;
+            y: parent.height - App.dock-height - 16px - self.height;
+        }
 
-    // One error alert at a time, above the player bar.
-    if App.alert-text != "" && !App.capturing: ErrorAlert {
-        width: min(520px, parent.width - 32px);
-        x: (parent.width - self.width) / 2;
-        y: parent.height - App.dock-height - 16px - self.height - (App.update-state != "" && !App.capturing ? 60px + 8px : 0px);
+        // One error alert at a time, above the player bar.
+        if App.alert-text != "" && !App.capturing: ErrorAlert {
+            width: min(520px, parent.width - 32px);
+            x: (parent.width - self.width) / 2;
+            y: parent.height - App.dock-height - 16px - self.height - (App.update-state != "" && !App.capturing ? 60px + 8px : 0px);
+        }
     }
+    if !App.native-menu: DesktopMenu { width: parent.width; available-height: parent.height - 52px; }
+    if !App.native-menu: WindowEdges { width: parent.width; height: parent.height; }
 }

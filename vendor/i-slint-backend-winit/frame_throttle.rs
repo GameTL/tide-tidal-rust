@@ -15,7 +15,11 @@ pub fn create_frame_throttle(
     _winit_window: &winit::window::Window,
     _is_wayland: bool,
 ) -> Box<dyn FrameThrottle> {
-    if _is_wayland {
+    // TIDE patch: on Windows and Linux (X11 too) the WGPU renderer's vsync
+    // paces redraws. The timer below ticks in whole milliseconds (4 ms at
+    // 240 Hz) and drifts against the 4.17 ms refresh, dropping frames while
+    // scrolling.
+    if _is_wayland || cfg!(any(windows, target_os = "linux")) {
         WinitBasedFrameThrottle::create()
     } else {
         #[cfg(target_vendor = "apple")]
