@@ -148,7 +148,9 @@ jobs:
           v="${NEXT#v}"
           # Keep Cargo.toml workspace.package.version in sync for Info.plist.
           perl -i -pe "s/^version = \"\\d+\\.\\d+\\.\\d+\"/version = \"$v\"/" Cargo.toml
-          cargo metadata --locked --no-deps --format-version 1 >/dev/null || cargo generate-lockfile
+          # Move the workspace crates to the new version in Cargo.lock too; the
+          # macOS packaging builds with --locked.
+          cargo update --workspace
 
       # Optional: with a Developer ID certificate the app is signed and notarized,
       # so Gatekeeper opens it without the "Apple could not verify" warning.
