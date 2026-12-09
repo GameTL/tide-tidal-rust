@@ -1097,6 +1097,35 @@ impl Ctx {
         self.api.read().unwrap().clone()
     }
 
+    /// Install new credentials. Requests rejected as unauthorized renew the token
+    /// and are sent again once.
+    pub fn set_api(self: &Arc<Self>, api: Option<ApiHandle>) {
+        let weak = Arc::downgrade(self);
+        let api = api.map(|h| {
+            h.with_reauth(move |stale: String| {
+                let weak = weak.clone();
+                async move {
+                    let ctx = weak.upgrade()?;
+                    let mut svc = ctx.svc.lock().await;
+                    // Another request may have renewed it while this one waited.
+                    if let Some(current) = ctx.api().filter(|h| h.token() != stale) {
+                        return Some(current.token().to_string());
+                    }
+                    if let Err(e) = svc.force_refresh().await {
+                        tracing::warn!("token refresh after a 401 failed: {e}");
+                        return None;
+                    }
+                    let fresh = svc.handle()?;
+                    let token = fresh.token().to_string();
+                    drop(svc);
+                    ctx.set_api(Some(fresh));
+                    Some(token)
+                }
+            })
+        });
+        *self.api.write().unwrap() = api;
+    }
+
     fn audio_quality_key(&self) -> String {
         self.settings.read().unwrap().quality.to_uppercase()
     }
@@ -3696,7 +3725,7 @@ impl Ui {
             if !ok {
                 tracing::warn!("Could not refresh the session; running from local cache only");
             }
-            *ctx.api.write().unwrap() = if ok { api } else { None };
+            ctx.set_api(if ok { api } else { None });
             on_ui(move |ui| {
                 ui.app()
                     .set_username(username.unwrap_or_else(|| "TIDAL".into()).into());
@@ -4501,7 +4530,7 @@ impl Ui {
             // The existing session is only replaced once the new one is saved.
             match svc.finish_pkce_login(&redirect_url).await {
                 Ok(username) => {
-                    *ctx.api.write().unwrap() = svc.handle();
+                    ctx.set_api(svc.handle());
                     *ctx.svc.lock().await = svc;
                     // Cached files were fetched at the old quality cap.
                     let _ = ctx.audio.clear();
@@ -9611,17 +9640,20 @@ impl Ui {
         });
     }
 
-    /// Keep the API handle fresh (access tokens expire after a few hours).
+    /// Keep the API handle fresh (access tokens expire after a few hours): renew it
+    /// shortly before it expires. Checked every minute, since the sleep clock stops
+    /// while the machine is suspended.
     pub fn start_token_refresh(self: &Rc<Self>) {
         self.spawn(|ctx| async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 if ctx.api().is_none() {
                     continue;
                 }
                 let mut svc = ctx.svc.lock().await;
                 match svc.refresh().await {
-                    Ok(()) => *ctx.api.write().unwrap() = svc.handle(),
+                    Ok(true) => ctx.set_api(svc.handle()),
+                    Ok(false) => {}
                     Err(e) => tracing::warn!("token refresh failed: {e}"),
                 }
             }

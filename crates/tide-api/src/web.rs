@@ -3,6 +3,9 @@
 //! Everything here goes through untyped JSON so that upstream schema drift
 //! degrades a single field instead of failing the whole response.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -209,12 +212,27 @@ pub fn video_cover_url(uuid: &str, size: u32) -> String {
     )
 }
 
+/// Called with a token TIDAL rejected; returns a fresh token, or `None` when the
+/// session cannot be renewed.
+pub type Reauth =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync>;
+
 /// Cheap, cloneable snapshot of the credentials needed to call the API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiHandle {
     pub(crate) token: String,
     pub(crate) country: String,
     pub(crate) user_id: u64,
+    pub(crate) reauth: Option<Reauth>,
+}
+
+impl std::fmt::Debug for ApiHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiHandle")
+            .field("country", &self.country)
+            .field("user_id", &self.user_id)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn http() -> &'static reqwest::Client {
@@ -928,12 +946,46 @@ impl ApiHandle {
         self.user_id
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder, url: &str) -> Result<Value, ApiError> {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Renew the access token whenever TIDAL rejects it as expired.
+    pub fn with_reauth<F, Fut>(mut self, reauth: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<String>> + Send + 'static,
+    {
+        self.reauth = Some(Arc::new(move |stale| Box::pin(reauth(stale))));
+        self
+    }
+
+    /// Send with the bearer token; on a 401, renew the token once and resend.
+    async fn authed(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, ApiError> {
+        let retry = self.reauth.as_ref().and_then(|r| Some((r, req.try_clone()?)));
         let resp = req
             .bearer_auth(&self.token)
             .header("x-tidal-client-version", CLIENT_VERSION)
             .send()
             .await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        let Some((reauth, req)) = retry else {
+            return Ok(resp);
+        };
+        let Some(token) = reauth(self.token.clone()).await else {
+            return Ok(resp);
+        };
+        Ok(req
+            .bearer_auth(token)
+            .header("x-tidal-client-version", CLIENT_VERSION)
+            .send()
+            .await?)
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder, url: &str) -> Result<Value, ApiError> {
+        let resp = self.authed(req).await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -1419,13 +1471,7 @@ impl ApiHandle {
         let q = [("countryCode", self.country.as_str())];
         let url = format!("{V1}/playlists/{playlist_id}");
         // Edits must carry the playlist's current ETag.
-        let head = http()
-            .get(&url)
-            .query(&q)
-            .bearer_auth(&self.token)
-            .header("x-tidal-client-version", CLIENT_VERSION)
-            .send()
-            .await?;
+        let head = self.authed(http().get(&url).query(&q)).await?;
         if !head.status().is_success() {
             return Err(ApiError::Client(format!(
                 "HTTP {} for {url}",
