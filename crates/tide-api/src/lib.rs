@@ -250,13 +250,33 @@ impl TidalService {
             token: self.client.session.auth.access_token.clone()?,
             country: self.country_code(),
             user_id: self.client.session.auth.user_id?,
+            reauth: None,
         })
     }
 
-    /// Refresh the access token if it is close to expiry and persist the session.
-    pub async fn refresh(&mut self) -> Result<(), ApiError> {
+    /// Refresh the access token if it expires within five minutes and persist the session.
+    /// Returns whether it was renewed.
+    pub async fn refresh(&mut self) -> Result<bool, ApiError> {
+        // tidlers only renews a token that has already expired: renew ahead of that.
+        let auth = &self.client.session.auth;
+        let expires_at = auth
+            .last_refresh_time
+            .zip(auth.refresh_expiry)
+            .map(|(at, ttl)| at + ttl);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if expires_at.is_some_and(|t| now + 5 * 60 < t) {
+            return Ok(false);
+        }
+        self.force_refresh().await?;
+        Ok(true)
+    }
+
+    /// Renew the access token now, even if it looks unexpired, and persist the session.
+    pub async fn force_refresh(&mut self) -> Result<(), ApiError> {
         self.client
-            .refresh_access_token(false)
+            .refresh_access_token(true)
             .await
             .map_err(|e| ApiError::Auth(e.to_string()))?;
         self.save_session()
