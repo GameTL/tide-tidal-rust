@@ -23,6 +23,7 @@ use tide_audio::{AudioPlayer, Loudness, Normalization, TrackQueueItem};
 use tide_cache::{AudioCache, ImageCache, MetadataCache, PlaybackCursor, SavedPlayback};
 use tide_macos::{MacMediaControls, MediaControlEvent};
 
+use crate::search::{SearchQuery, Searchable};
 use crate::signal::signal_path;
 use crate::{
     App, ArtistLink, CardData, CreditLine, LyricLine, MainWindow, MemPart, MemSample, SectionData,
@@ -546,6 +547,51 @@ mod tests {
     }
 
     #[test]
+    fn track_filter_combines_title_album_and_credited_artists() {
+        let tracks = [
+            TrackItem {
+                title: "Gimme Love".into(),
+                artist: "Joji".into(),
+                ..Default::default()
+            },
+            TrackItem {
+                title: "Daylight".into(),
+                artist: "Joji".into(),
+                artists: vec![ArtistRef {
+                    id: "2".into(),
+                    name: "Diplo".into(),
+                }],
+                album: "Nectar".into(),
+                ..Default::default()
+            },
+        ];
+        for query in ["joji day", "  DAY   joji ", "nect diplo day", "joji dylght"] {
+            let matches = filter_tracks(&tracks, query);
+            assert_eq!(matches.len(), 1, "{query}");
+            assert_eq!(matches[0].title, "Daylight", "{query}");
+        }
+        assert!(filter_tracks(&tracks, "day love").is_empty());
+        assert!(filter_tracks(&tracks, "joji dyt").is_empty());
+        for query in ["joji", "   "] {
+            let matches = filter_tracks(&tracks, query);
+            assert_eq!(matches.len(), 2);
+            assert_eq!(matches[0].title, "Gimme Love");
+        }
+    }
+
+    #[test]
+    fn grid_filter_combines_title_subtitle_and_creator() {
+        let cards = [Card {
+            title: "Daylight".into(),
+            subtitle: "Playlist".into(),
+            by: "Joji".into(),
+            ..Default::default()
+        }];
+        let groups = arrange_grid(&cards, "joji dylght play", "A-Z", "None", false);
+        assert_eq!(groups[0].1.len(), 1);
+    }
+
+    #[test]
     fn grid_is_filtered_sorted_and_grouped() {
         let album = |title: &str, by: &str, added: &str, released: &str| Card {
             kind: "album".into(),
@@ -577,7 +623,7 @@ mod tests {
         assert_eq!(flat("A-Z"), ["apple", "Mango", "Zebra"]);
         assert_eq!(flat("Artist"), ["Mango", "Zebra", "apple"]);
         assert_eq!(flat("Release date"), ["Mango", "apple", "Zebra"]);
-        // Search results: "Relevance" leaves the server's order alone.
+        // Search results: "Relevance" keeps the initial relevance order.
         assert_eq!(flat("Relevance"), ["Zebra", "apple", "Mango"]);
         for kind in ["search-albums", "search-playlists"] {
             let (sorts, groups) = grid_options(kind);
@@ -2127,6 +2173,16 @@ struct SyncState {
 /// The toolbar wave fills for at least this long, so a quick check reads as one.
 const SYNC_MIN_SHOWN: Duration = Duration::from_millis(1200);
 
+/// Each term can match a different field on the same track.
+fn filter_tracks(tracks: &[TrackItem], query: &str) -> Vec<TrackItem> {
+    let query = SearchQuery::new(query);
+    tracks
+        .iter()
+        .filter(|track| track.matches_query(&query))
+        .cloned()
+        .collect()
+}
+
 /// Sort and group choices for a grid page; the first of each is the default.
 fn grid_options(kind: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match kind {
@@ -2139,7 +2195,7 @@ fn grid_options(kind: &str) -> (&'static [&'static str], &'static [&'static str]
             &["None", "Creator", "Title"],
         ),
         "artist-releases" => (&["Release date", "A-Z"], &[]),
-        // Search results keep the server's order unless sorted. Same lists as views.slint.
+        // Search results keep their relevance order unless sorted. Same lists as views.slint.
         "search-albums" => (
             &["Relevance", "A-Z", "Artist", "Release date"],
             &["None", "Artist", "Year", "Title"],
@@ -2158,15 +2214,10 @@ fn arrange_grid(
     group: &str,
     combine_others: bool,
 ) -> Vec<(String, Vec<Card>)> {
-    let needle = filter.trim().to_lowercase();
+    let query = SearchQuery::new(filter);
     let mut cards: Vec<Card> = cards
         .iter()
-        .filter(|c| {
-            needle.is_empty()
-                || c.title.to_lowercase().contains(&needle)
-                || c.subtitle.to_lowercase().contains(&needle)
-                || c.by.to_lowercase().contains(&needle)
-        })
+        .filter(|c| c.matches_query(&query))
         .cloned()
         .collect();
     let title = |c: &Card| c.title.to_lowercase();
@@ -5365,7 +5416,6 @@ impl Ui {
             self.present_grid();
             return;
         }
-        let needle = text.trim().to_lowercase();
         let (tracks, title) = {
             let st = self.state.borrow();
             let src: &[TrackItem] = match st.history.get(st.hist_pos) {
@@ -5373,16 +5423,7 @@ impl Ui {
                 Some(Page::Later) => &st.later.tracks,
                 _ => return,
             };
-            let tracks = src
-                .iter()
-                .filter(|t| {
-                    needle.is_empty()
-                        || t.title.to_lowercase().contains(&needle)
-                        || t.artist.to_lowercase().contains(&needle)
-                        || t.album.to_lowercase().contains(&needle)
-                })
-                .cloned()
-                .collect();
+            let tracks = filter_tracks(src, text);
             let title = match st.history.get(st.hist_pos) {
                 Some(Page::Later) => "Save for Later",
                 _ => "Tracks",
@@ -6371,34 +6412,36 @@ impl Ui {
                 app.set_page_title(format!("Results for “{query}”").into());
                 app.set_tracks_show_date(false);
                 self.reset_search_lists();
-                let cache_key = format!("search:{}", query.to_lowercase());
+                let key = query.to_lowercase();
+                let cache_key = format!("search:{key}");
                 let catalog_query = query.clone();
                 let video_query = query.clone();
                 let playlist_query = query.clone();
                 let album_query = query.clone();
                 self.load_shelf(
-                    format!("search-albums:{}", query.to_lowercase()),
+                    format!("search-albums:{key}"),
                     page_gen,
                     Shelf::SearchAlbums,
                     move |api| async move { api.search_albums(&album_query).await },
                 );
                 self.load_shelf(
-                    format!("search-videos:{}", query.to_lowercase()),
+                    format!("search-videos:{key}"),
                     page_gen,
                     Shelf::SearchVideos,
                     move |api| async move { api.search_videos(&video_query).await },
                 );
                 self.load_shelf(
-                    format!("search-playlists:{}", query.to_lowercase()),
+                    format!("search-playlists:{key}"),
                     page_gen,
                     Shelf::SearchPlaylists,
                     move |api| async move { api.search_playlists(&playlist_query).await },
                 );
                 self.load_catalog(
-                    format!("search-catalog:{}", query.to_lowercase()),
+                    format!("search-catalog:{key}"),
                     page_gen,
                     move |api| async move { api.search_catalog(&catalog_query).await },
-                    |ui, cards: Vec<Card>| {
+                    |ui, mut cards: Vec<Card>| {
+                        ui.prioritize_search_results(&mut cards);
                         ui.app()
                             .set_search_cards(ModelRc::from(ui.cards_model("search", &cards, 96)));
                     },
@@ -6681,7 +6724,15 @@ impl Ui {
         }
     }
 
-    fn present_shelf(self: &Rc<Self>, shelf: Shelf, cards: Vec<Card>) {
+    fn prioritize_search_results(&self, results: &mut [impl Searchable]) {
+        let st = self.state.borrow();
+        if let Some(Page::Search(query)) = st.history.get(st.hist_pos) {
+            SearchQuery::new(query).prioritize(results);
+        }
+    }
+
+    fn present_shelf(self: &Rc<Self>, shelf: Shelf, mut cards: Vec<Card>) {
+        self.prioritize_search_results(&mut cards);
         let model = ModelRc::new(VecModel::from(self.rows_for(&cards)));
         let app = self.app();
         match shelf {
@@ -7977,7 +8028,7 @@ impl Ui {
         F: FnOnce(ApiHandle) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Vec<TrackItem>, tide_api::ApiError>> + Send,
     {
-        let cached: Vec<TrackItem> = self
+        let mut cached: Vec<TrackItem> = self
             .ctx
             .meta
             .get_json(cache_key)
@@ -7986,6 +8037,7 @@ impl Ui {
         self.app().set_loading(cached.is_empty());
         let had_cached_tracks = !cached.is_empty();
         let cached_json = serde_json::to_string(&cached).unwrap_or_default();
+        self.prioritize_search_results(&mut cached);
         self.set_tracks(cached, context);
         let (cache_key, context) = (cache_key.to_string(), context.to_string());
         self.sync_begin(page_gen);
@@ -8000,7 +8052,7 @@ impl Ui {
                 return;
             };
             match fetch(api).await {
-                Ok(tracks) => {
+                Ok(mut tracks) => {
                     let json = serde_json::to_string(&tracks).unwrap_or_default();
                     let changed = json != cached_json;
                     let _ = ctx.meta.put_json(&cache_key, &json);
@@ -8008,6 +8060,7 @@ impl Ui {
                         if ui.state.borrow().page_gen == page_gen {
                             ui.app().set_loading(false);
                             if changed {
+                                ui.prioritize_search_results(&mut tracks);
                                 ui.update_tracks(tracks, &context);
                             }
                         }
@@ -8557,14 +8610,9 @@ impl Ui {
         self.dsp_sync_device();
         self.dsp_present_upsample();
         let output = player.output_info();
-        app.set_output_info(
-            format!(
-                "{} · {} · {}",
-                output.name,
-                output.kind.label(),
-                crate::signal::output_format(&output)
-            )
-            .into(),
+        app.set_output_name(output.name.as_str().into());
+        app.set_output_details(
+            format!("{} · {}", output.kind.label(), crate::signal::output_format(&output)).into(),
         );
         let Some(format) = player.format_info().filter(|_| app.get_has_track()) else {
             if let Ok(mut st) = self.state.try_borrow_mut() {
@@ -9999,7 +10047,7 @@ impl Ui {
                                 app.get_elapsed(),
                                 app.get_quality_label(),
                                 app.get_signal_title(),
-                                app.get_output_info(),
+                                format_args!("{} · {}", app.get_output_name(), app.get_output_details()),
                                 app.get_video_active(),
                                 app.get_video_quality_label(),
                             );

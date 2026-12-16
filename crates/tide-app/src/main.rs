@@ -6,6 +6,7 @@ mod controller;
 mod logfile;
 mod mem;
 mod platform;
+mod search;
 mod signal;
 mod update;
 #[cfg(target_os = "macos")]
@@ -363,7 +364,8 @@ async fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             let api = svc.handle().ok_or("no credentials")?;
             println!("Searching Tidal for: '{}'...", query);
-            let results = api.search_tracks(&query).await?;
+            let mut results = api.search_tracks(&query).await?;
+            search::SearchQuery::new(&query).prioritize(&mut results);
             if results.is_empty() {
                 println!("No tracks found.");
             } else {
