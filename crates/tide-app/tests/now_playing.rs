@@ -1,10 +1,13 @@
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, ModelRc, VecModel};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc, VecModel};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 slint::include_modules!();
+
+#[path = "../src/queue.rs"]
+mod queue;
 
 fn advance(win: &slint::Window, millis: u64) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(millis));
@@ -265,13 +268,13 @@ fn lyrics_toggle_seek_and_sync() {
     advance(win, 700);
 
     // The window draws its menu bar here: the content starts at y 40 and is
-    // 860 high. The lyric column spans x 755..1315, y 104..740; the sung
+    // 860 high. The lyric column spans x 774..1334, y 104..744; the sung
     // line rests 38% of the way down; the [ Lyrics | Queue ] pill sits left of
     // the search field (group width 309px: 3px pads around four 68px
     // segments, then 31px to the divider and past it).
     let top = 40.;
     let (pill_x, pill_y) = (1440. - 407. - 309. + 3. + 34., top + 32.);
-    let (line_x, anchor) = (790., top + 64. + 636. * 0.38);
+    let (line_x, anchor) = (830., top + 64. + 640. * 0.38);
     click(win, line_x, anchor);
     assert_eq!(*seeks.borrow(), [8], "the sung line sits at the anchor and seeks");
 
@@ -298,7 +301,7 @@ fn lyrics_toggle_seek_and_sync() {
     advance(win, 700);
     wheel(win, line_x, 400., -150.);
     advance(win, 700);
-    click(win, 1315. - 50., 740. - 24.);
+    click(win, 1334. - 50., 744. - 24.);
     advance(win, 700);
     click(win, line_x, anchor);
     assert_eq!(*seeks.borrow().last().unwrap(), 8, "Sync lyrics returns to the sung line");
@@ -375,16 +378,12 @@ fn queue_panel_toggle_play_menu_and_player_bar_button() {
         "opening Queue requests cover artwork for visible rows"
     );
 
-    // QueueColumn aligns with the artwork's top edge (on-y ~118.8px + 40px menu
-    // bar = ~158.8px), with a 56px context header, 4px pad, and 58px rows.
-    let col_x = 755.;
+    let col_x = 774.;
     let col_w = 560.;
-    let col_top = top + 118.8;
-    let header_h = 56.;
-    let first_row_y = col_top + header_h + 4. + 29.;
+    let first_row_y = top + 92. + 56. + 4. + 27.;
 
-    // Left-clicking row 1 jumps to index 1.
-    click(win, col_x + 160., first_row_y + 58.);
+    // The cover still jumps directly to the chosen entry.
+    click(win, col_x + 28., first_row_y + 54.);
     assert_eq!(*played.borrow(), [1]);
 
     // Clicking the More button on row 0 opens that track's context menu.
@@ -392,7 +391,7 @@ fn queue_panel_toggle_play_menu_and_player_bar_button() {
     assert_eq!(*menus.borrow(), ["q-0"]);
 
     // Right-clicking row 2 opens its context menu too.
-    let pos = LogicalPosition::new(col_x + 160., first_row_y + 58. * 2.);
+    let pos = LogicalPosition::new(col_x + 160., first_row_y + 54. * 2.);
     win.dispatch_event(WindowEvent::PointerMoved { position: pos });
     win.dispatch_event(WindowEvent::PointerPressed { position: pos, button: PointerEventButton::Right });
     win.dispatch_event(WindowEvent::PointerReleased { position: pos, button: PointerEventButton::Right });
@@ -413,15 +412,15 @@ fn queue_panel_toggle_play_menu_and_player_bar_button() {
     // instead of navigating away to the Queue page.
     let bar_y = 900. - app.get_player_height() + 48.;
     let queue_btn_x = 1440. - 20. - 86. - 12. - 8. - 16. - 5. * 34. - 4. * 8. + 17.;
-    let mut toggled = false;
+    let mut toggled = None;
     for dx in (-40..=120).step_by(8) {
         click(win, queue_btn_x + dx as f32, bar_y);
         if app.get_show_queue() {
-            toggled = true;
+            toggled = Some(queue_btn_x + dx as f32);
             break;
         }
     }
-    assert!(toggled, "overlay player bar Queue icon toggles Queue in-place");
+    let button_x = toggled.expect("overlay player bar Queue icon toggles Queue in-place");
     advance(win, 700);
     assert!(
         art_windows.borrow().last().is_some_and(|&(_, count)| count > 0),
@@ -475,4 +474,155 @@ fn queue_panel_toggle_play_menu_and_player_bar_button() {
     click(win, lyrics_x, pill_y);
     assert_eq!(app.get_np_tab(), "");
     assert!(app.get_show_lyrics(), "Lyrics takes over from Similar tracks");
+
+    app.set_show_now_playing(false);
+    app.set_view("album".into());
+    app.on_open_now_playing({
+        let weak = ui.as_weak();
+        move || weak.unwrap().global::<App>().set_show_now_playing(true)
+    });
+    advance(win, 700);
+    click(win, button_x, bar_y);
+    assert!(app.get_show_now_playing() && app.get_show_queue());
+    assert!(!app.get_show_lyrics());
+    assert_eq!(app.get_view(), "album");
+    assert!(navs.borrow().is_empty());
+    advance(win, 700);
+
+    app.set_queue_history_count(20);
+    app.on_toggle_queue_history({
+        let weak = ui.as_weak();
+        move || {
+            let ui = weak.unwrap();
+            let app = ui.global::<App>();
+            app.set_queue_history(!app.get_queue_history());
+        }
+    });
+    let history_x = col_x + col_w - 46.;
+    click(win, history_x, top + 104.);
+    assert!(app.get_queue_history());
+    advance(win, 300);
+    click(win, col_x + 170., first_row_y - 20. + 54. * 3.);
+    assert_eq!(
+        *played.borrow(),
+        [1, 3],
+        "a history row rewinds with a click"
+    );
+    click(win, history_x, top + 104.);
+    assert!(!app.get_queue_history());
+}
+
+#[test]
+fn queue_drag_moves_ranges_and_separate_rows_without_playing() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = MainWindow::new().unwrap();
+    let app = ui.global::<App>();
+    let win = ui.window();
+    ui.show().unwrap();
+    win.dispatch_event(WindowEvent::Resized {
+        size: LogicalSize::new(1440., 900.),
+    });
+    app.set_logged_in(true);
+    app.set_has_track(true);
+    app.set_current_id("live".into());
+    app.set_np_context("Album".into());
+    app.set_np_queue(ModelRc::new(VecModel::from(
+        (0..30)
+            .map(|i| TrackData {
+                title: format!("Track {i}").into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    )));
+    app.on_select_queue_row(queue::select);
+    let moves = Rc::new(std::cell::RefCell::new(Vec::new()));
+    app.on_reorder_queue({
+        let moves = moves.clone();
+        move |rows, slot| {
+            let rows = rows.iter().collect::<Vec<_>>();
+            assert!(queue::reordered(&(0..30).collect::<Vec<_>>(), &rows, slot).is_some());
+            moves.borrow_mut().push((rows, slot));
+        }
+    });
+    let played = Rc::new(Cell::new(-1));
+    app.on_play_queue_index({
+        let played = played.clone();
+        move |index| played.set(index)
+    });
+    app.set_show_queue(true);
+    app.set_show_now_playing(true);
+    advance(win, 700);
+
+    let y = |row: i32| 219. + row as f32 * 54.;
+    let pos = |row| LogicalPosition::new(940., y(row));
+    let press = |row| {
+        win.dispatch_event(WindowEvent::PointerMoved { position: pos(row) });
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: pos(row),
+            button: PointerEventButton::Left,
+        });
+    };
+    let drag = |row| win.dispatch_event(WindowEvent::PointerMoved { position: pos(row) });
+    let release = |row| {
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: pos(row),
+            button: PointerEventButton::Left,
+        })
+    };
+    let modified_click = |key: Key, row| {
+        win.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        click(win, 940., y(row));
+        win.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    };
+
+    click(win, 940., y(1));
+    modified_click(Key::Shift, 3);
+    modified_click(Key::Control, 5);
+    modified_click(Key::Control, 2);
+    assert_eq!(
+        app.get_queue_selection().rows.iter().collect::<Vec<_>>(),
+        [1, 3, 5]
+    );
+
+    press(3);
+    drag(7);
+    assert!(app.get_queue_dragging());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(220));
+    release(7);
+    assert!(!app.get_queue_dragging());
+    assert_eq!(*moves.borrow(), [(vec![1, 3, 5], 7)]);
+
+    press(6);
+    drag(0);
+    release(0);
+    assert_eq!(moves.borrow()[1], (vec![6], 0));
+    press(4);
+    drag(1);
+    key(win, Key::Escape);
+    drag(2);
+    release(2);
+    assert!(app.get_show_now_playing());
+    assert!(!app.get_queue_dragging());
+    assert_eq!(moves.borrow().len(), 2);
+    assert_eq!(played.get(), -1);
+    advance(win, 700);
+    click(win, 940., y(4));
+    click(win, 940., y(4));
+    assert_eq!(played.get(), 4);
+
+    // A changed queue must invalidate a pending press, including when two
+    // consecutive entries have the same track id.
+    press(2);
+    app.set_queue_revision(app.get_queue_revision() + 1);
+    drag(6);
+    release(6);
+    assert_eq!(moves.borrow().len(), 2);
+
+    press(0);
+    drag(10);
+    for _ in 0..25 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(17));
+    }
+    release(10);
+    assert!(moves.borrow()[2].1 > 10, "holding by the edge scrolls down");
 }

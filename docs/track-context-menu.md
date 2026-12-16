@@ -1,9 +1,10 @@
 # Track context menu
 
 Right-click a track or activate its **…** button to open the same menu on home
-track cards, track tables (including the queue), and the player bar. Secondary
-clicks on linked artist and album text also open the track menu; primary clicks
-keep their existing behavior. Opening the menu does not change playback.
+track cards, track tables, the Now Playing queue and its history, and the
+player bar. Secondary clicks on linked artist and album text also open the
+track menu. Primary clicks keep their existing behavior. Opening the menu
+does not change playback.
 
 The menu shows the track artwork, title, and artist, followed by:
 

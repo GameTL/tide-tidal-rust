@@ -18,6 +18,9 @@ pub enum CacheError {
     NoDir,
 }
 
+/// Previous tracks available to the transport, independent of listening statistics.
+pub const QUEUE_HISTORY_LIMIT: usize = 1_000;
+
 /// Half-life of a play when ranking tracks for the offline cache.
 pub const SCORE_HALF_LIFE_DAYS: f64 = 30.0;
 
@@ -381,6 +384,11 @@ impl MetadataCache {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS queue_history (
+                seq INTEGER PRIMARY KEY,
+                track_id TEXT NOT NULL REFERENCES tracks(id)
+            );
+
             CREATE TABLE IF NOT EXISTS playback_queue (
                 queue_idx INTEGER PRIMARY KEY,
                 track_id TEXT NOT NULL REFERENCES tracks(id)
@@ -659,6 +667,42 @@ impl MetadataCache {
         Ok(result)
     }
 
+    /// Every active queue track is already in the tracks table. Keep repeated
+    /// plays as separate entries and prune only this session's back stack.
+    pub fn push_queue_history(&self, id: &str) -> Result<(), CacheError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO queue_history (track_id) VALUES (?1)", [id])?;
+        tx.execute(
+            "DELETE FROM queue_history WHERE seq <= (SELECT seq FROM queue_history
+             ORDER BY seq DESC LIMIT 1 OFFSET ?1)",
+            [QUEUE_HISTORY_LIMIT],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pop_queue_history(&self, count: usize) -> Result<(), CacheError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM queue_history WHERE seq IN
+             (SELECT seq FROM queue_history ORDER BY seq DESC LIMIT ?1)",
+            [count],
+        )?;
+        Ok(())
+    }
+
+    pub fn queue_history(&self) -> Result<std::collections::VecDeque<TrackItem>, CacheError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.title, t.artist, t.artist_id, t.album, t.album_id,
+                    t.duration_secs, t.cover_url, t.audio_quality, t.explicit, t.artists
+             FROM queue_history h JOIN tracks t ON t.id = h.track_id ORDER BY h.seq",
+        )?;
+        Ok(stmt
+            .query_map([], Self::row_to_track)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Persist the full playback queue, play order, and transport/volume state in one transaction.
     pub fn save_playback_queue(&self, state: &SavedPlayback) -> Result<(), CacheError> {
         let now = SystemTime::now()
@@ -857,6 +901,7 @@ impl MetadataCache {
         tx.execute("DELETE FROM playback_order", [])?;
         tx.execute("DELETE FROM playback_queue", [])?;
         tx.execute("DELETE FROM playback_session", [])?;
+        tx.execute("DELETE FROM queue_history", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -1877,6 +1922,38 @@ mod tests {
         cache.record_cache_lookup("current", true).unwrap();
         cache.record_cache_lookup("once", false).unwrap();
         assert_eq!(cache.cache_hit_stats(), (2, 1));
+    }
+
+    #[test]
+    fn queue_history_keeps_the_last_thousand_and_rewinds_across_queue_changes() {
+        let cache = MetadataCache::in_memory().unwrap();
+        let track = |id: &str| TrackItem {
+            id: id.into(),
+            ..Default::default()
+        };
+        for id in ["oldest", "post", "newest"] {
+            cache.upsert_track(&track(id)).unwrap();
+        }
+        cache.push_queue_history("oldest").unwrap();
+        for _ in 0..999 {
+            cache.push_queue_history("post").unwrap();
+        }
+        cache.push_queue_history("newest").unwrap();
+        cache
+            .save_playback_queue(&SavedPlayback {
+                queue: vec![track("daydreaming")],
+                order: vec![0],
+                ..Default::default()
+            })
+            .unwrap();
+        let history = cache.queue_history().unwrap();
+        assert_eq!(history.len(), 1_000);
+        assert_eq!(history[0].id, "post");
+        assert_eq!(history[999].id, "newest");
+        cache.pop_queue_history(2).unwrap();
+        assert_eq!(cache.queue_history().unwrap().len(), 998);
+        cache.clear_playback_state().unwrap();
+        assert!(cache.queue_history().unwrap().is_empty());
     }
 
     #[test]

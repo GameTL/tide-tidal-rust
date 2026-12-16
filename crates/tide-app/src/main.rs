@@ -6,6 +6,7 @@ mod controller;
 mod logfile;
 mod mem;
 mod platform;
+mod queue;
 mod search;
 mod signal;
 mod update;

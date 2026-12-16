@@ -5854,6 +5854,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "dirs",
  "ed25519-dalek",
+ "fontique",
  "i-slint-backend-testing",
  "i-slint-renderer-skia",
  "image",

@@ -967,15 +967,13 @@ export component ModulesPage inherits Rectangle {
 component TrackHeader inherits Rectangle {
     in property <string> text;
     in property <TrackSortColumn> column;
-    property <bool> sortable: App.view != "queue";
-    property <bool> selected: sortable && App.track-sort-column == column;
+    property <bool> selected: App.track-sort-column == column;
     property <bool> numbered: column == TrackSortColumn.position;
 
     accessible-role: button;
-    accessible-enabled: sortable;
-    accessible-label: sortable ? "Sort by " + (numbered ? "track position" : text) : text;
+    accessible-label: "Sort by " + (numbered ? "track position" : text);
     accessible-description: selected ? (App.track-sort-descending ? "Descending" : "Ascending") : "";
-    accessible-action-default => { if (sortable) { App.sort-tracks(column); } }
+    accessible-action-default => { App.sort-tracks(column); }
 
     border-radius: 4px;
     background: focus.has-focus ? #ffffff18 : transparent;
@@ -1004,7 +1002,6 @@ component TrackHeader inherits Rectangle {
 
     focus := FocusScope {
         width: 0px;
-        enabled: root.sortable;
         changed has-focus => { App.track-sort-focused = self.has-focus; }
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == Key.Space) {
@@ -1015,7 +1012,6 @@ component TrackHeader inherits Rectangle {
         }
     }
     area := TouchArea {
-        enabled: root.sortable;
         mouse-cursor: pointer;
         clicked => { App.sort-tracks(root.column); }
     }
@@ -3096,22 +3092,26 @@ component QueueRow inherits Rectangle {
     in property <TrackData> track;
     in property <bool> interactive: true;
     in property <bool> show-divider: true;
+    in property <bool> reorderable;
+    in property <bool> selected;
+    in property <bool> hovered;
     callback play();
 
-    property <bool> hot: body.has-hover || more-ta.has-hover;
+    property <bool> hot: root.hovered || body.has-hover || more-ta.has-hover;
     property <bool> show-time: root.width >= 320px && root.track.duration != "";
     property <length> right-w: root.show-time ? 84px : 44px;
 
     height: 58px;
     border-radius: 10px;
-    background: root.hot ? #ffffff1a : transparent;
+    background: root.selected ? #0a68dc : root.hot ? #ffffff1a : transparent;
 
+    accessible-role: button;
+    accessible-enabled: root.interactive;
+    accessible-label: root.track.title + (root.track.artist != "" ? " by " + root.track.artist : "");
+    accessible-action-default => { if (root.interactive) { root.play(); } }
     body := TouchArea {
-        enabled: root.interactive;
+        enabled: root.interactive && !root.reorderable;
         mouse-cursor: pointer;
-        accessible-role: button;
-        accessible-label: root.track.title + (root.track.artist != "" ? " by " + root.track.artist : "");
-        accessible-action-default => { root.play(); }
         clicked => { root.play(); }
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
@@ -3122,7 +3122,7 @@ component QueueRow inherits Rectangle {
 
     Cover {
         x: 8px;
-        y: 8px;
+        y: (parent.height - 42px) / 2;
         width: 42px;
         height: 42px;
         radius: 6px;
@@ -3131,7 +3131,7 @@ component QueueRow inherits Rectangle {
 
     Rectangle {
         x: 8px;
-        y: 8px;
+        y: (parent.height - 42px) / 2;
         width: 42px;
         height: 42px;
         border-radius: 6px;
@@ -3232,11 +3232,16 @@ component QueueColumn inherits Rectangle {
     in property <float> reveal: 1;
     in property <bool> interactive: true;
 
-    property <length> header-h: App.np-context != "" ? 56px : 36px;
-    property <length> row-h: 58px;
+    property <bool> history: App.queue-history;
+    property <length> header-h: App.np-context != "" && !root.history ? 56px : 36px;
+    changed history => {
+        root.scroll = 0px;
+        root.over-raw = 0px;
+    }
+    property <length> row-h: 54px;
     property <length> list-pad: 4px;
     property <length> view-h: max(0px, root.height - root.header-h);
-    property <length> content-h: App.np-queue.length * root.row-h + 2 * root.list-pad;
+    property <length> content-h: (root.dragging ? App.queue-selection.remaining.length + 1 : root.queue-len) * root.row-h + 2 * root.list-pad;
     property <length> max-scroll: max(0px, root.content-h - root.view-h);
     property <length> scroll: 0px;
     // Elastic macOS rubber-band overscroll when pulling past the top or bottom.
@@ -3258,12 +3263,61 @@ component QueueColumn inherits Rectangle {
     property <length> fade-band: min(root.view-h * 0.16, 72px);
     property <length> top-fade: min(max(0px, root.shown-scroll) * 1.5, root.fade-band);
     property <length> bottom-fade: min(max(0px, root.max-scroll - root.shown-scroll) * 1.5, root.fade-band);
-    property <int> first: max(0, floor((root.shown-scroll - root.list-pad) / root.row-h));
-    property <int> visible-rows: max(1, ceil(max(1px, root.view-h) / root.row-h) + 2);
+    // The row above the viewport can slide into it while the gap moves.
+    property <int> first: max(0, floor((root.shown-scroll - root.list-pad) / root.row-h) - (root.dragging ? 1 : 0));
+    property <int> visible-rows: max(1, ceil(max(1px, root.view-h) / root.row-h) + 3);
+    // Artwork is cached by original position, even while a large selection
+    // is lifted out of the virtual list.
+    property <int> art-first: root.dragging && root.first < App.queue-selection.remaining.length
+        ? App.queue-selection.remaining[root.first] : root.first;
     property <int> queue-len: App.np-queue.length;
     property <string> current-track: App.current-id;
 
-    clip: true;
+    // The viewport holds the pointer throughout a drag. Its virtual rows
+    // can slide, scroll and be recycled without losing the grab.
+    property <int> pressed-row: -1;
+    property <int> pressed-revision;
+    property <bool> modified;
+    property <bool> moved-row;
+    property <bool> dragging: App.queue-dragging && root.interactive;
+    property <int> count: App.queue-selection.rows.length;
+    property <int> pointer-row: floor((q-scroller.mouse-y + root.shown-scroll - root.list-pad) / root.row-h);
+    property <bool> on-row: root.pointer-row >= 0 && root.pointer-row < root.queue-len;
+    property <bool> on-cover: q-scroller.mouse-x >= 8px && q-scroller.mouse-x < 50px;
+    property <int> slot: clamp(root.pointer-row, 0, App.queue-selection.remaining.length);
+    property <length> lift-x: clamp(q-scroller.mouse-x - q-scroller.pressed-x, -root.width * 0.35, root.width * 0.35);
+    property <length> lift-y: q-scroller.mouse-y - root.grab-y;
+    property <length> grab-y;
+    // On lift, close the old holes and leave one moving insertion gap.
+    property <float> gathered: root.dragging ? 1 : 0;
+    animate gathered { duration: root.dragging ? 180ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    // On release the real rows settle from the last pointer position.
+    property <length> drop-x;
+    property <length> drop-y;
+    property <int> drop-slot: -1;
+    property <float> floating: root.dragging ? 1 : 0;
+    animate floating { duration: root.dragging ? 0ms : 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    property <float> settling: !root.dragging && root.drop-slot >= 0 ? root.floating : 0;
+
+    changed interactive => {
+        if (!root.interactive) {
+            root.pressed-row = -1;
+            App.queue-dragging = false;
+        }
+    }
+    property <float> pull: !root.dragging ? 0
+        : clamp((q-scroller.mouse-y - root.view-h + 42px) / 42px, 0, 1)
+        - clamp((42px - q-scroller.mouse-y) / 42px, 0, 1);
+    Timer {
+        interval: 16ms;
+        running: root.pull != 0;
+        triggered => { root.scroll = clamp(root.scroll + root.pull * 12px, 0px, root.max-scroll); }
+    }
+    function select-row(row: int, toggle: bool, extend: bool) {
+        App.queue-selection = App.select-queue-row(App.queue-selection, root.queue-len, row, toggle, extend);
+    }
+
+    clip: !root.dragging;
     opacity: root.reveal;
     cache-rendering-hint: root.reveal > 0 && root.reveal < 1;
     accessible-role: AccessibleRole.list;
@@ -3271,17 +3325,17 @@ component QueueColumn inherits Rectangle {
 
     init => {
         if (self.visible) {
-            App.np-queue-visible(root.first, root.visible-rows);
+            App.np-queue-visible(root.art-first, root.visible-rows);
         }
     }
-    changed first => {
+    changed art-first => {
         if (self.visible) {
-            App.np-queue-visible(root.first, root.visible-rows);
+            App.np-queue-visible(root.art-first, root.visible-rows);
         }
     }
     changed visible-rows => {
         if (self.visible) {
-            App.np-queue-visible(root.first, root.visible-rows);
+            App.np-queue-visible(root.art-first, root.visible-rows);
         }
     }
     changed current-track => {
@@ -3295,7 +3349,7 @@ component QueueColumn inherits Rectangle {
     // its covers go meanwhile: ask for them again when it comes back.
     changed visible => {
         if (self.visible) {
-            App.np-queue-visible(root.first, root.visible-rows);
+            App.np-queue-visible(root.art-first, root.visible-rows);
         }
     }
     changed queue-len => {
@@ -3303,7 +3357,7 @@ component QueueColumn inherits Rectangle {
             root.scroll = root.max-scroll;
         }
         if (self.visible) {
-            App.np-queue-visible(root.first, root.visible-rows);
+            App.np-queue-visible(root.art-first, root.visible-rows);
         }
     }
 
@@ -3315,14 +3369,38 @@ component QueueColumn inherits Rectangle {
         Text {
             x: 8px;
             y: 0px;
-            width: max(0px, parent.width - 16px);
-            text: "Continue Playing";
+            width: max(0px, parent.width - (App.queue-history-count > 0 ? 96px : 16px));
+            text: root.history ? "History" : "Continue Playing";
             color: white;
             font-size: 18px;
             font-weight: 700;
             overflow: elide;
         }
-        if App.np-context != "": Rectangle {
+        if App.queue-history-count > 0: Rectangle {
+            x: parent.width - self.width - 8px;
+            y: -2px;
+            width: 76px;
+            height: 28px;
+            border-radius: 14px;
+            background: toggle-history.has-hover ? #ffffff30 : #ffffff16;
+            accessible-role: button;
+            accessible-label: root.history ? "Up Next" : "History";
+            accessible-action-default => { App.toggle-queue-history(); }
+            toggle-history := TouchArea {
+                enabled: root.interactive;
+                mouse-cursor: pointer;
+                clicked => { App.toggle-queue-history(); }
+            }
+            Text {
+                text: root.history ? "Up Next" : "History";
+                color: white;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if App.np-context != "" && !root.history: Rectangle {
             x: 8px;
             y: 25px;
             width: max(0px, parent.width - 16px);
@@ -3361,6 +3439,65 @@ component QueueColumn inherits Rectangle {
         clip: true;
 
         q-scroller := TouchArea {
+            enabled: root.interactive;
+            mouse-cursor: root.dragging ? grabbing : root.on-row && root.on-cover ? pointer : default;
+            pointer-event(e) => {
+                if (root.history) { return; }
+                if (e.kind == PointerEventKind.cancel) {
+                    root.pressed-row = -1;
+                    App.queue-dragging = false;
+                } else if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up && root.on-row) {
+                    App.request-track-menu(App.np-queue[root.pointer-row].id,
+                        self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    root.pressed-row = root.on-row ? root.pointer-row : -1;
+                    root.pressed-revision = App.queue-revision;
+                    root.modified = e.modifiers.control || e.modifiers.shift;
+                    root.moved-row = false;
+                    root.drop-slot = -1;
+                    root.grab-y = self.mouse-y + root.shown-scroll - root.list-pad - root.pressed-row * root.row-h;
+                    // Defer collapsing an existing selection until release:
+                    // any one of its rows can pick up the whole group.
+                    if (root.modified || !root.on-row || root.pressed-row >= App.queue-selection.marked.length
+                        || !App.queue-selection.marked[root.pressed-row]) {
+                        root.select-row(root.pressed-row, e.modifiers.control, e.modifiers.shift);
+                    }
+                } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                    if (root.dragging) {
+                        if (self.mouse-x >= 0px && self.mouse-x < self.width && self.mouse-y >= -24px && self.mouse-y <= self.height + 24px) {
+                            root.drop-slot = root.slot;
+                            root.drop-x = root.lift-x;
+                            root.drop-y = root.lift-y - (root.list-pad + root.slot * root.row-h - root.shown-scroll);
+                            App.reorder-queue(App.queue-selection.rows, root.slot);
+                        }
+                        App.queue-dragging = false;
+                    } else if (!root.moved-row && !root.modified && root.on-row && root.pressed-row == root.pointer-row
+                        && root.pressed-revision == App.queue-revision) {
+                        if (root.on-cover) {
+                            App.play-queue-index(root.pointer-row);
+                        } else if (root.count > 1) {
+                            root.select-row(root.pointer-row, false, false);
+                        }
+                    }
+                    root.pressed-row = -1;
+                }
+            }
+            moved => {
+                if (self.pressed && !root.moved-row && root.pressed-row >= 0 && root.count > 0
+                    && root.pressed-revision == App.queue-revision && App.queue-selection.marked[root.pressed-row]
+                    && (abs(self.mouse-y - self.pressed-y) > 5px || abs(self.mouse-x - self.pressed-x) > 5px)) {
+                    root.moved-row = true;
+                    root.over-raw = 0px;
+                    App.queue-dragging = true;
+                    root.scroll = min(root.scroll, root.max-scroll);
+                }
+            }
+            double-clicked => {
+                if (!root.modified && !root.moved-row && !root.on-cover && root.on-row
+                    && root.pressed-row == root.pointer-row && root.pressed-revision == App.queue-revision) {
+                    App.play-queue-index(root.pointer-row);
+                }
+            }
             scroll-event(e) => {
                 if (e.delta-y == 0 || !root.interactive || App.np-queue.length == 0) {
                     return reject;
@@ -3397,19 +3534,32 @@ component QueueColumn inherits Rectangle {
                 background: @conic-gradient(at root.top-fade root.bottom-fade, #46414401 0deg, #46414401 360deg);
 
                 for i in root.visible-rows: Rectangle {
-                    x: 0px;
-                    y: root.list-pad + (root.first + i) * root.row-h - root.shown-scroll;
+                    // Keep the same delegate for a given rank as the viewport
+                    // scrolls, so only changes of insertion gap are animated.
+                    property <int> rank: root.first + mod(i - mod(root.first, root.visible-rows) + root.visible-rows, root.visible-rows);
+                    property <int> source: root.dragging
+                        ? (rank < App.queue-selection.remaining.length ? App.queue-selection.remaining[rank] : -1)
+                        : rank;
+                    property <bool> marked: !root.dragging && rank < App.queue-selection.marked.length && App.queue-selection.marked[rank];
+                    property <float> gap: root.dragging && rank >= root.slot ? 1 : 0;
+                    animate gap { duration: root.dragging ? 155ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    property <length> displacement: root.dragging
+                        ? ((source - rank) * (1 - root.gathered) + gap) * root.row-h
+                        : root.settling * (marked ? root.drop-y : rank > root.drop-slot ? (1 - root.count) * root.row-h : 0px);
+                    x: marked ? root.drop-x * root.settling : 0px;
+                    y: root.list-pad + rank * root.row-h - root.shown-scroll + displacement;
                     width: max(0px, root.width - 8px);
                     height: root.row-h;
-                    background: transparent;
-                    visible: root.first + i < App.np-queue.length;
-                    if root.first + i < App.np-queue.length: QueueRow {
+                    if source >= 0 && source < root.queue-len: QueueRow {
                         width: parent.width;
                         height: parent.height;
-                        track: App.np-queue[root.first + i];
-                        interactive: root.interactive;
-                        show-divider: root.first + i + 1 < App.np-queue.length;
-                        play => { App.play-queue-index(root.first + i); }
+                        track: App.np-queue[parent.source];
+                        interactive: root.interactive && !root.dragging;
+                        reorderable: !root.history;
+                        hovered: !root.dragging && q-scroller.has-hover && root.pointer-row == parent.rank;
+                        selected: parent.marked;
+                        show-divider: !parent.marked && parent.source + 1 < root.queue-len;
+                        play => { App.play-queue-index(parent.source); }
                     }
                 }
             }
@@ -3427,6 +3577,50 @@ component QueueColumn inherits Rectangle {
         height: self.thumb-h;
         border-radius: 1.5px;
         background: #ffffff38;
+    }
+
+    // A bounded stack follows the pointer outside the scrolling fade mask.
+    if root.dragging: Rectangle {
+        x: root.lift-x;
+        y: root.header-h + root.lift-y;
+        width: max(0px, root.width - 8px);
+        height: root.row-h * min(root.count, 9);
+        opacity: root.floating;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: #00000054;
+        border-radius: 9px;
+        background: #00000001;
+        for i in min(root.count, 9): QueueRow {
+            x: 0px;
+            y: i * root.row-h;
+            width: parent.width;
+            height: root.row-h - 1px;
+            // Scrolling can evict the source artwork during a long drag.
+            property <TrackData> snapshot;
+            init => { self.snapshot = App.np-queue[App.queue-selection.rows[i]]; }
+            track: self.snapshot;
+            selected: true;
+            interactive: false;
+            show-divider: false;
+            opacity: min(0.96, (9 - i) * 0.22);
+        }
+        if root.count > 1: Rectangle {
+            x: clamp(q-scroller.mouse-x - root.lift-x + 10px, 0px, parent.width - self.width);
+            y: root.grab-y + 8px;
+            width: max(22px, badge.preferred-width + 12px);
+            height: 22px;
+            border-radius: 11px;
+            background: #ff3b30;
+            badge := Text {
+                text: root.count;
+                color: white;
+                font-size: 12px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
     }
 
     if App.np-queue.length == 0: VerticalLayout {
@@ -3839,6 +4033,7 @@ export component NowPlayingView inherits Rectangle {
     changed queue-live => {
         if (!root.queue-live) {
             App.np-queue-visible(0, 0);
+            if (App.queue-history) { App.toggle-queue-history(); }
         }
     }
 
@@ -3849,7 +4044,7 @@ export component NowPlayingView inherits Rectangle {
     property <length> margin: clamp(root.width * 0.05, 32px, 96px);
     property <length> gap: clamp(root.width * 0.045, 32px, 80px);
     property <length> centred-size: max(0px, min(root.room * 0.86, root.width - 2 * root.margin));
-    property <length> side-size: max(0px, min(root.room * 0.84, (root.width - 2 * root.margin - root.gap) * 0.46, 640px));
+    property <length> side-size: max(0px, min(root.room * 0.92, (root.width - 2 * root.margin - root.gap) * 0.49, 720px));
     property <length> column-w: max(0px, min(root.width - 2 * root.margin - root.gap - root.side-size, 560px));
     property <length> pair-x: (root.width - root.side-size - root.gap - root.column-w) / 2;
     // Narrow.
@@ -3904,19 +4099,22 @@ export component NowPlayingView inherits Rectangle {
     property <float> panel-t: clamp((root.panel - (root.narrow ? 0.35 : 0.2)) / (root.narrow ? 0.65 : 0.8), 0, 1);
     property <float> panel-fade: root.panel-t * root.panel-t * (3 - 2 * root.panel-t);
     property <length> col-x: root.narrow ? root.pad : root.dest-x + root.art + root.gap;
-    property <length> queue-y: root.narrow ? root.top + 12px : max(root.top + 16px, root.on-y);
+    property <length> queue-y: root.narrow ? root.top + 8px : clamp(root.on-y, root.top + 12px, root.top + 28px);
     property <length> queue-bottom: root.narrow
         ? root.narrow-meta-on - 12px
-        : min(root.height - App.player-height - 64px, root.on-y + root.on-size + root.meta-h);
+        : root.height - App.player-height - 60px;
     property <length> queue-h: max(0px, root.queue-bottom - root.queue-y);
 
     Rectangle {
         x: root.slot-x + (root.dest-x - root.slot-x) * root.expansion;
         y: root.slot-y + (root.dest-y - root.slot-y) * root.expansion;
-        width: root.base;
-        height: root.base;
+        // The Linux renderer can ignore transforms on the nested cover.
+        // Give it the actual bounds so the thumbnail clears the controls.
+        property <bool> size-directly: Platform.os == OperatingSystemType.linux;
+        width: size-directly ? root.base * root.grow : root.base;
+        height: self.width;
         transform-origin: { x: 0px, y: 0px };
-        transform-scale: root.grow;
+        transform-scale: size-directly ? 1 : root.grow;
         Rectangle {
             transform-origin: { x: self.width / 2, y: self.height / 2 };
             transform-scale: root.lift;
@@ -3929,7 +4127,7 @@ export component NowPlayingView inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     source: App.np-motion.width > 0 ? App.np-motion : App.np-cover-large.width > 0 ? App.np-cover-large : App.np-cover;
-                    radius: (4px - 2px * root.expansion) / max(root.grow, 0.001);
+                    radius: (4px - 2px * root.expansion) / (Platform.os == OperatingSystemType.linux ? 1 : max(root.grow, 0.001));
                 }
             }
         }
@@ -3972,7 +4170,7 @@ export component NowPlayingView inherits Rectangle {
         y: 0px;
         width: root.col-w + 2 * root.side-fade;
         height: root.height;
-        clip: true;
+        clip: !App.queue-dragging;
 
         // Horizontal smoothstep alpha fade along both sides while sliding/swiping
         // (vendor/i-slint-renderer-skia/fade.rs); zero layer cost at rest.
@@ -3988,7 +4186,7 @@ export component NowPlayingView inherits Rectangle {
                 x: root.side-fade + (0 - root.page) * root.span;
                 y: root.top;
                 width: root.col-w;
-                height: root.narrow ? root.narrow-meta-on - 12px - root.top : root.height - App.player-height - 64px - root.top;
+                height: max(0px, root.queue-bottom - root.top);
                 font-size: clamp(self.width * 0.045, 18px, 30px);
                 reveal: root.expansion * root.panel-fade * root.near(0);
                 glass: root.glass;

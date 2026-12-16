@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 slint = { version = "1.18.1", features = ["unstable-winit-030"] }
+fontique = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 tide-api = { path = "../tide-api" }
 tide-cache = { path = "../tide-cache" }

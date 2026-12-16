@@ -56,6 +56,7 @@ pub struct Settings {
     pub show_audio_metadata: bool,
     /// Draw each sidebar page's key letter white. Holding ⌘ shows them anyway.
     pub show_key_letters: bool,
+    pub font_choice: String,
     /// Size limit of the offline audio cache.
     pub cache_max_gb: f64,
     /// Re-download the most played tracks when they are missing from the cache.
@@ -109,6 +110,7 @@ impl Default for Settings {
             show_collection: true,
             show_audio_metadata: true,
             show_key_letters: true,
+            font_choice: "default".into(),
             cache_max_gb: 20.0,
             keep_most_played: true,
             rate_matching: true,
@@ -130,12 +132,38 @@ impl Default for Settings {
     }
 }
 
+// Use the same system families as Slint. macOS exposes its UI font under
+// a private family name, while locally installed SF releases use public names.
+fn sf_family() -> &'static str {
+    static FAMILY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let mut fonts = fontique::Collection::new(Default::default());
+        [
+            "SF Pro Text",
+            "SF Pro",
+            "SF Pro Display",
+            ".SF NS",
+            #[cfg(target_os = "macos")]
+            "System Font",
+        ]
+        .into_iter()
+        .find(|name| fonts.family_id(name).is_some())
+        .unwrap_or_default()
+    })
+}
+
 impl Settings {
     pub fn load(meta: &MetadataCache) -> Self {
         let mut settings: Self = meta
             .get_json("settings")
             .and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default();
+        if !matches!(
+            settings.font_choice.as_str(),
+            "default" | "inter" | "sf-pro"
+        ) {
+            settings.font_choice = "default".into();
+        }
         settings.grid_size = settings.grid_size.clamp(0, 4);
         settings.zoom_percent = crate::zoom::normalize(settings.zoom_percent);
         settings.crossfade_secs = settings.crossfade_secs.clamp(1, 12);
@@ -405,10 +433,12 @@ mod tests {
             context: "Road trip".into(),
             ..Default::default()
         };
-        assert!(matches!(state.playback_page(), Page::Detail(card) if card.id == "playlist-42"));
+        assert!(
+            matches!(state.playback_page(), Some(Page::Detail(card)) if card.id == "playlist-42")
+        );
         state.playback_source = None;
         state.context = "My Tracks".into();
-        assert!(matches!(state.playback_page(), Page::Tracks));
+        assert!(matches!(state.playback_page(), Some(Page::Tracks)));
     }
 
     #[test]
@@ -530,12 +560,117 @@ mod tests {
             shuffle: true,
             ..Default::default()
         };
-        let upcoming: Vec<_> = state
-            .upcoming_tracks()
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
+        let upcoming: Vec<_> = state.upcoming_tracks().map(|t| t.id.as_str()).collect();
         assert_eq!(upcoming, ["A", "C"]);
+    }
+
+    #[test]
+    fn previous_crosses_queues_without_visiting_unplayed_search_results() {
+        let tracks = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| TrackItem {
+                    id: id.to_string(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut state = State {
+            queue: tracks(&["unplayed", "post", "other"]),
+            order: vec![1, 2, 0],
+            ..Default::default()
+        };
+        state.remember_current();
+        state.queue = tracks(&["result", "daydreaming", "next"]);
+        state.order = vec![0, 1, 2];
+        state.pos = 1;
+        assert!(state.rewind(1));
+        assert_eq!(state.queue[state.order[state.pos]].id, "post");
+        assert_eq!(
+            state
+                .upcoming_tracks()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["daydreaming", "next"]
+        );
+        assert!(!state.rewind(1));
+        state.remember_current();
+        state.pos += 1;
+        assert!(state.rewind(1));
+        assert_eq!(
+            state.queue.len(),
+            4,
+            "an adjacent replay should reuse the entry"
+        );
+        for _ in 0..1_010 {
+            state.remember_current();
+        }
+        assert_eq!(state.played.len(), 1_000);
+        assert!(state.rewind(1_000));
+        assert_eq!(state.played.len(), 0);
+        assert_eq!(state.order.len(), state.queue.len());
+    }
+
+    #[test]
+    fn queue_drop_preserves_history_duplicates_and_saved_play_order() {
+        for shuffle in [false, true] {
+            let mut state = State {
+                queue: ["past", "now", "a", "b", "a", "c", "d"]
+                    .map(|id| TrackItem {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                order: if shuffle {
+                    vec![0, 1, 4, 6, 2, 3, 5]
+                } else {
+                    (0..7).collect()
+                },
+                pos: 1,
+                shuffle,
+                ..Default::default()
+            };
+            let order = crate::queue::reordered(&state.order[2..], &[1, 2, 4], 0).unwrap();
+            state.set_upcoming_order(&order);
+            let cache = MetadataCache::in_memory().unwrap();
+            cache
+                .save_playback_queue(&SavedPlayback {
+                    queue: state.queue,
+                    order: state.order,
+                    pos: state.pos,
+                    shuffle,
+                    ..Default::default()
+                })
+                .unwrap();
+            let saved = cache.load_playback_state().unwrap().unwrap();
+            assert_eq!(saved.pos, 1);
+            let ids: Vec<_> = saved
+                .order
+                .iter()
+                .map(|&i| saved.queue[i].id.as_str())
+                .collect();
+            if shuffle {
+                assert_eq!(ids, ["past", "now", "d", "a", "c", "a", "b"]);
+                assert_eq!(saved.order, [0, 1, 6, 2, 5, 4, 3]);
+            } else {
+                assert_eq!(ids, ["past", "now", "b", "a", "d", "a", "c"]);
+                assert_eq!(saved.order, [0, 1, 2, 3, 4, 5, 6]);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_drop_uses_the_gap_after_removal_and_rejects_invalid_positions() {
+        let order = [4, 3, 2, 1, 0];
+        let drop = |rows: &[i32], slot| crate::queue::reordered(&order, rows, slot);
+        assert_eq!(drop(&[0, 2], 3).unwrap(), [3, 1, 0, 4, 2]);
+        assert_eq!(drop(&[3], 1).unwrap(), [4, 1, 3, 2, 0]);
+        assert_eq!(drop(&[1, 2], 1).unwrap(), order);
+        assert_eq!(drop(&[0, 1, 2, 3, 4], 0).unwrap(), order);
+        for rows in [&[][..], &[1, 1], &[3, 2], &[-1], &[5]] {
+            assert!(drop(rows, 0).is_none());
+        }
+        assert!(drop(&[1, 2], 4).is_none());
+        assert!(drop(&[1], -1).is_none());
     }
 
     #[test]
@@ -1006,6 +1141,25 @@ mod tests {
     }
 
     #[test]
+    fn interface_font_survives_restart_and_unknown_values_use_the_default() {
+        let meta = MetadataCache::in_memory().unwrap();
+        assert_eq!(Settings::load(&meta).font_choice, "default");
+        for (choice, expected) in [
+            ("inter", "inter"),
+            ("sf-pro", "sf-pro"),
+            ("unknown", "default"),
+        ] {
+            let settings = Settings {
+                font_choice: choice.into(),
+                ..Default::default()
+            };
+            meta.put_json("settings", &serde_json::to_string(&settings).unwrap())
+                .unwrap();
+            assert_eq!(Settings::load(&meta).font_choice, expected);
+        }
+    }
+
+    #[test]
     fn loads_display_defaults_from_existing_settings() {
         let meta = MetadataCache::in_memory().unwrap();
         assert!(Settings::load(&meta).rate_matching);
@@ -1403,7 +1557,6 @@ enum Page {
     ArtistTracks(Card),
     ArtistReleases { artist: Card, singles: bool },
     Search(String),
-    Queue,
     Settings,
     Dsp,
     Explore,
@@ -1560,6 +1713,9 @@ struct State {
     /// The playlist open in the Edit dialog, as it was when the dialog opened.
     editing: Option<PlaylistDetail>,
     queue: Vec<TrackItem>,
+    // Only songs actually visited, oldest first. The prefix of `order` may
+    // instead contain unplayed search results or a different shuffle.
+    played: VecDeque<TrackItem>,
     order: Vec<usize>,
     pos: usize,
     context: String,
@@ -1620,13 +1776,9 @@ impl State {
             .collect()
     }
 
-    fn playback_page(&self) -> Page {
-        self.playback_source.clone().unwrap_or_else(|| {
-            if self.context == "My Tracks" || self.context == "Tracks" {
-                Page::Tracks
-            } else {
-                Page::Queue
-            }
+    fn playback_page(&self) -> Option<Page> {
+        self.playback_source.clone().or_else(|| {
+            matches!(self.context.as_str(), "My Tracks" | "Tracks").then_some(Page::Tracks)
         })
     }
 
@@ -1643,6 +1795,46 @@ impl State {
         Some(index)
     }
 
+    fn remember_current(&mut self) -> Option<&str> {
+        let track = self.queue.get(*self.order.get(self.pos)?)?.clone();
+        if self.played.len() == tide_cache::QUEUE_HISTORY_LIMIT {
+            self.played.pop_front();
+        }
+        self.played.push_back(track);
+        Some(&self.played.back()?.id)
+    }
+
+    /// Reuse adjacent entries when walking back through the same list. Across
+    /// queue boundaries, put the requested history immediately before the
+    /// current song so Next returns to it, with its upcoming tracks intact.
+    fn rewind(&mut self, count: usize) -> bool {
+        if count == 0 || count > self.played.len() || self.pos >= self.order.len() {
+            return false;
+        }
+        let keep = self.played.len() - count;
+        while self.played.len() > keep
+            && self.pos > 0
+            && self.queue[self.order[self.pos - 1]].id == self.played.back().unwrap().id
+        {
+            self.played.pop_back();
+            self.pos -= 1;
+        }
+        let extra = self.played.len() - keep;
+        if extra > 0 {
+            let start = self.order[self.pos];
+            self.queue.splice(start..start, self.played.drain(keep..));
+            for index in &mut self.order {
+                if *index >= start {
+                    *index += extra;
+                }
+            }
+            self.order.splice(self.pos..self.pos, start..start + extra);
+        }
+        self.pending_seek = None;
+        self.prefetched_for = None;
+        true
+    }
+
     fn insert_next(&mut self, track: TrackItem) {
         // Keep the backing queue in list order, while inserting immediately
         // after the current track in the independent shuffled order.
@@ -1657,12 +1849,28 @@ impl State {
         self.prefetched_for = None;
     }
 
-    fn upcoming_tracks(&self) -> Vec<TrackItem> {
+    fn set_upcoming_order(&mut self, order: &[usize]) {
+        let start = self.pos + 1;
+        if self.shuffle {
+            // Turning shuffle off restores the original list.
+            self.order[start..].copy_from_slice(order);
+        } else {
+            // Keep the backing list in manual order across a shuffle cycle.
+            let moved: Vec<_> = order
+                .iter()
+                .map(|&i| std::mem::take(&mut self.queue[i]))
+                .collect();
+            for (&i, track) in self.order[start..].iter().zip(moved) {
+                self.queue[i] = track;
+            }
+        }
+    }
+
+    fn upcoming_tracks(&self) -> impl Iterator<Item = &TrackItem> {
         self.order
             .iter()
             .skip(self.pos.saturating_add(1))
-            .filter_map(|&i| self.queue.get(i).cloned())
-            .collect()
+            .filter_map(|&i| self.queue.get(i))
     }
 }
 
@@ -3676,6 +3884,11 @@ impl Ui {
             .update_settings(|s| s.show_collection = on));
         bind!(on_set_show_audio_metadata, |ui, on| ui
             .update_settings(|s| s.show_audio_metadata = on));
+        bind!(on_choose_font, |ui, choice| {
+            ui.nav_finish();
+            ui.state.borrow_mut().snaps.clear();
+            ui.update_settings(|s| s.font_choice = choice.to_string());
+        });
         bind!(on_set_show_key_letters, |ui, on| ui
             .update_settings(|s| s.show_key_letters = on));
         bind!(on_clear_cache, |ui| {
@@ -3739,6 +3952,14 @@ impl Ui {
             ui.app().set_show_lyrics(on);
         });
         bind!(on_seek_lyric, |ui, row| ui.seek_lyric(row));
+        app.on_select_queue_row(crate::queue::select);
+        bind!(on_reorder_queue, |ui, rows, slot| ui
+            .reorder_queue(rows, slot));
+        bind!(on_toggle_queue_history, |ui| {
+            let app = ui.app();
+            app.set_queue_history(!app.get_queue_history());
+            ui.refresh_np_queue();
+        });
         bind!(on_play_queue_index, |ui, index| ui.play_queue_index(index));
         bind!(on_np_tab_opened, |ui, _tab| ui.load_np_tab());
         bind!(on_play_np_similar, |ui, index| ui.play_np_similar(index));
@@ -3757,6 +3978,7 @@ impl Ui {
         app.set_logged_in(has_session);
         app.set_quality_label("Max".into());
         app.set_app_version(env!("CARGO_PKG_VERSION").into());
+        app.set_inter_license(include_str!("../assets/inter/OFL.txt").into());
         self.present_settings();
         self.dsp_boot();
         crate::zoom::schedule(&self.win);
@@ -3838,6 +4060,7 @@ impl Ui {
             st.shuffle = saved.shuffle;
             st.repeat = saved.repeat_mode;
             if has_queue {
+                st.played = self.ctx.meta.queue_history().unwrap_or_default();
                 st.queue = saved.queue;
                 st.order = saved.order;
                 st.pos = saved.pos;
@@ -4396,6 +4619,10 @@ impl Ui {
         let app = self.app();
         let settings = self.ctx.settings.read().unwrap().clone();
         app.set_zoom_percent(settings.zoom_percent);
+        if settings.font_choice == "sf-pro" {
+            app.set_sf_family(sf_family().into());
+        }
+        app.set_font_choice(settings.font_choice.into());
         app.set_quality(settings.quality.into());
         app.set_show_collection(settings.show_collection);
         app.set_show_audio_metadata(settings.show_audio_metadata);
@@ -5328,9 +5555,6 @@ impl Ui {
 
     fn sort_tracks(self: &Rc<Self>, column: TrackSortColumn) {
         let app = self.app();
-        if app.get_view() == "queue" {
-            return;
-        }
         let descending = {
             let mut st = self.state.borrow_mut();
             st.track_sort.select(column);
@@ -5465,7 +5689,6 @@ impl Ui {
             "mixes" => Page::Mixes,
             "playlists" => Page::Playlists,
             "albums" => Page::Albums,
-            "queue" => Page::Queue,
             "settings" => Page::Settings,
             "dsp" => Page::Dsp,
             "escape-home" => {
@@ -6450,23 +6673,6 @@ impl Ui {
                     api.search_tracks(&query).await
                 });
             }
-            Page::Queue => {
-                app.set_view("queue".into());
-                app.set_nav_key("queue".into());
-                app.set_page_title("Play queue".into());
-                app.set_tracks_show_date(false);
-                let (tracks, context) = {
-                    let st = self.state.borrow();
-                    let upcoming = st
-                        .order
-                        .iter()
-                        .skip(st.pos)
-                        .filter_map(|i| st.queue.get(*i).cloned())
-                        .collect();
-                    (upcoming, st.context.clone())
-                };
-                self.set_tracks(tracks, &context);
-            }
             Page::Settings => {
                 app.set_view("settings".into());
                 app.set_nav_key("".into());
@@ -6487,12 +6693,8 @@ impl Ui {
         if was == "grid" && now != "grid" {
             self.drop_grid_art();
         }
-        let tracks_view = |v: &str| {
-            matches!(
-                v,
-                "tracks" | "detail" | "album" | "artist" | "search" | "queue"
-            )
-        };
+        let tracks_view =
+            |v: &str| matches!(v, "tracks" | "detail" | "album" | "artist" | "search");
         if tracks_view(&was) && !tracks_view(now.as_str()) {
             self.drop_track_art();
         }
@@ -8093,6 +8295,7 @@ impl Ui {
             st.page_tracks
                 .iter()
                 .chain(st.queue.iter())
+                .chain(st.played.iter())
                 .chain(st.np_similar.iter())
                 .chain(st.sections.iter().flat_map(|section| section.tracks.iter()))
                 .find(|track| track.id == id)
@@ -8153,7 +8356,6 @@ impl Ui {
         let Some(track) = track else { return };
         if self.current_track().is_none() {
             self.play_queue(vec![track], 0, "", None, None);
-            self.refresh_queue_page();
             return;
         }
         self.queue_next(track);
@@ -8161,6 +8363,13 @@ impl Ui {
 
     /// Put `track` right after the one playing. Something must be playing or queued.
     fn queue_next(self: &Rc<Self>, track: TrackItem) {
+        self.cancel_prefetch();
+        self.state.borrow_mut().insert_next(track);
+        self.persist_queue();
+        self.refresh_np_queue();
+    }
+
+    fn cancel_prefetch(self: &Rc<Self>) {
         // A stale prefetch can be downloading, waiting in the audio queue, or
         // already decoded. Cancel all three before changing the playback order.
         {
@@ -8171,26 +8380,71 @@ impl Ui {
         if !self.state.borrow().loading_track {
             self.sync_gapless_transition();
         }
-        self.state.borrow_mut().insert_next(track);
+        self.state.borrow_mut().prefetched_for = None;
+    }
+
+    fn reorder_queue(self: &Rc<Self>, rows: ModelRc<i32>, slot: i32) {
+        if self.app().get_queue_history() {
+            return;
+        }
+        let rows: Vec<_> = rows.iter().collect();
+        let revision = self.app().get_queue_revision();
+        let (order, changed_next) = {
+            let st = self.state.borrow();
+            let Some(upcoming) = st.order.get(st.pos + 1..) else {
+                return;
+            };
+            let Some(order) = crate::queue::reordered(upcoming, &rows, slot) else {
+                return;
+            };
+            let changed_next = order.first() != upcoming.first();
+            (order, changed_next)
+        };
+        if changed_next {
+            self.cancel_prefetch();
+            // A gapless handover may have just consumed the first row.
+            if revision != self.app().get_queue_revision() {
+                return;
+            }
+        }
+        let len = order.len() as i32;
+        {
+            let mut st = self.state.borrow_mut();
+            st.set_upcoming_order(&order);
+        }
         self.persist_queue();
         self.refresh_np_queue();
-        self.refresh_queue_page();
+        let first = crate::queue::select(Default::default(), len, slot, false, false);
+        self.app().set_queue_selection(crate::queue::select(
+            first,
+            len,
+            slot + rows.len() as i32 - 1,
+            false,
+            true,
+        ));
     }
 
     fn refresh_np_queue(self: &Rc<Self>) {
         let (model, keep) = {
             let mut st = self.state.borrow_mut();
-            let upcoming = st.upcoming_tracks();
-            let rows: Vec<TrackData> = upcoming
-                .iter()
-                .map(|t| track_row(t, st.fav_ids.contains(&t.id)))
-                .collect();
+            let app = self.app();
+            app.set_queue_history_count(st.played.len() as i32);
+            let row = |t: &TrackItem| track_row(t, st.fav_ids.contains(&t.id));
+            let rows: Vec<TrackData> = if app.get_queue_history() {
+                st.played.iter().rev().map(row).collect()
+            } else {
+                st.upcoming_tracks().map(row).collect()
+            };
             let model = Rc::new(VecModel::from(rows));
             st.np_queue_model = Some(model.clone());
             let keep = st.art_keep.get("np-queue").copied();
             (model, keep)
         };
-        self.app().set_np_queue(ModelRc::from(model.clone()));
+        let app = self.app();
+        app.set_queue_dragging(false);
+        app.set_queue_selection(Default::default());
+        app.set_queue_revision(app.get_queue_revision().wrapping_add(1));
+        app.set_np_queue(ModelRc::from(model.clone()));
         if let Some((from, upto)) = keep
             && upto > from
         {
@@ -8218,10 +8472,15 @@ impl Ui {
         let Ok(offset) = usize::try_from(index) else {
             return;
         };
+        if self.app().get_queue_history() {
+            self.rewind(offset + 1);
+            return;
+        }
         let jumped = {
             let mut st = self.state.borrow_mut();
             let target = st.pos.saturating_add(1).saturating_add(offset);
             if target < st.order.len() {
+                self.remember_current(&mut st);
                 st.pos = target;
                 st.pending_seek = None;
                 st.prefetched_for = None;
@@ -8235,24 +8494,6 @@ impl Ui {
         }
         self.persist_cursor();
         self.start_current();
-        self.refresh_queue_page();
-    }
-
-    fn refresh_queue_page(self: &Rc<Self>) {
-        if self.app().get_view() != "queue" {
-            return;
-        }
-        let (tracks, context) = {
-            let st = self.state.borrow();
-            let upcoming = st
-                .order
-                .iter()
-                .skip(st.pos)
-                .map(|&i| st.queue[i].clone())
-                .collect();
-            (upcoming, st.context.clone())
-        };
-        self.set_tracks(tracks, &context);
     }
 
     // ------------------------------------------------------------ playback
@@ -8268,13 +8509,7 @@ impl Ui {
         if let Some(index) = tracks.iter().position(|t| t.id == id) {
             let playing = self.page_card().map(|c| (c.kind, c.id));
             self.state.borrow_mut().playing_card = playing;
-            self.play_queue(
-                tracks,
-                index,
-                &context,
-                None,
-                self.playback_source_for_page(),
-            );
+            self.play_queue(tracks, index, &context, None, self.current_page());
         }
     }
 
@@ -8289,7 +8524,7 @@ impl Ui {
             && let Some(index) = tracks.iter().position(|t| t.id == id)
         {
             self.state.borrow_mut().playing_card = None;
-            self.play_queue(tracks, index, &title, None, self.playback_source_for_page());
+            self.play_queue(tracks, index, &title, None, self.current_page());
         }
     }
 
@@ -8311,20 +8546,7 @@ impl Ui {
         } else {
             0
         };
-        self.play_queue(
-            tracks,
-            start,
-            &context,
-            Some(shuffle),
-            self.playback_source_for_page(),
-        );
-    }
-
-    fn playback_source_for_page(&self) -> Option<Page> {
-        match self.current_page() {
-            Some(Page::Queue) => self.state.borrow().playback_source.clone(),
-            page => page,
-        }
+        self.play_queue(tracks, start, &context, Some(shuffle), self.current_page());
     }
 
     fn open_playing_album(self: &Rc<Self>) {
@@ -8354,7 +8576,15 @@ impl Ui {
             return;
         };
         let page = self.state.borrow().playback_page();
-        self.show_from_player(page, Some(track.id));
+        if let Some(page) = page {
+            self.show_from_player(page, Some(track.id));
+        } else {
+            // Restored and ad hoc queues may have no library page to reveal.
+            self.app().invoke_set_np_mode(1);
+            if !self.app().get_show_now_playing() {
+                self.toggle_now_playing();
+            }
+        }
     }
 
     /// Reuse the normal navigation wait/fade, while Now Playing collapses.
@@ -8410,6 +8640,7 @@ impl Ui {
     ) {
         {
             let mut st = self.state.borrow_mut();
+            self.remember_current(&mut st);
             if let Some(shuffle) = shuffle {
                 st.shuffle = shuffle;
             }
@@ -8483,6 +8714,14 @@ impl Ui {
         let _ = self.ctx.meta.update_playback_cursor(self.current_cursor());
     }
 
+    fn remember_current(&self, st: &mut State) {
+        if let Some(id) = st.remember_current()
+            && let Err(error) = self.ctx.meta.push_queue_history(id)
+        {
+            tracing::warn!("Could not save queue history: {error}");
+        }
+    }
+
     fn current_track(&self) -> Option<TrackItem> {
         let st = self.state.borrow();
         st.order.get(st.pos).and_then(|i| st.queue.get(*i)).cloned()
@@ -8518,6 +8757,7 @@ impl Ui {
         };
         self.push_playing_card();
         app.set_has_track(true);
+        app.set_queue_history(false);
         app.set_current_id(track.id.as_str().into());
         app.set_np_title(track.title.as_str().into());
         app.set_np_artist(track.artist.as_str().into());
@@ -8867,6 +9107,9 @@ impl Ui {
             Some(next) => {
                 {
                     let mut st = self.state.borrow_mut();
+                    if st.pos != next {
+                        self.remember_current(&mut st);
+                    }
                     st.pos = next;
                     st.pending_seek = None;
                 }
@@ -8889,16 +9132,28 @@ impl Ui {
             self.video_previous();
             return;
         }
-        if self.effective_elapsed() > Duration::from_secs(3) || self.state.borrow().pos == 0 {
+        if self.effective_elapsed() > Duration::from_secs(3)
+            || self.state.borrow().played.is_empty()
+        {
             self.seek(0.0);
             return;
         }
-        {
-            let mut st = self.state.borrow_mut();
-            st.pos -= 1;
-            st.pending_seek = None;
+        self.rewind(1);
+    }
+
+    fn rewind(self: &Rc<Self>, count: usize) {
+        let old_len = self.state.borrow().order.len();
+        if !self.state.borrow_mut().rewind(count) {
+            return;
         }
-        self.persist_cursor();
+        if let Err(error) = self.ctx.meta.pop_queue_history(count) {
+            tracing::warn!("Could not rewind queue history: {error}");
+        }
+        if self.state.borrow().order.len() == old_len {
+            self.persist_cursor();
+        } else {
+            self.persist_queue();
+        }
         self.start_current();
     }
 
@@ -9065,7 +9320,6 @@ impl Ui {
             .meta
             .update_playback_order(&order, self.current_cursor());
         self.refresh_np_queue();
-        self.refresh_queue_page();
     }
 
     fn cycle_repeat(&self) {
@@ -9206,6 +9460,9 @@ impl Ui {
                 st.last_serial = serial;
                 st.prefetched_for = None;
                 if let Some(next) = next {
+                    if st.pos != next {
+                        self.remember_current(&mut st);
+                    }
                     st.pos = next;
                 }
             }
@@ -9221,7 +9478,6 @@ impl Ui {
                 let _ = self.ctx.meta.record_play(&track.id);
             }
             self.persist_cursor();
-            self.refresh_queue_page();
         }
     }
 
@@ -9674,6 +9930,10 @@ impl Ui {
         self.detect_login_browser();
         app.set_sections(ModelRc::default());
         app.set_tracks(ModelRc::default());
+        app.set_queue_dragging(false);
+        app.set_queue_selection(Default::default());
+        app.set_queue_history(false);
+        app.set_queue_history_count(0);
         app.set_np_queue(ModelRc::default());
         app.set_show_queue(false);
         app.set_np_tab("".into());
