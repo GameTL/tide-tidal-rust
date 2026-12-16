@@ -505,8 +505,9 @@ export component SettingsView inherits Rectangle {
 
                 Card {
                     Row {
-                        title: "Sound output";
-                        detail: App.output-info;
+                        title: "Audio output";
+                        detail: App.output-name + (App.output-details == "" ? "" : "\n" + App.output-details);
+                        controls-width: 0px;
                         has-controls: false;
                     }
 

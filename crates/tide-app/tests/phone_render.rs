@@ -362,7 +362,8 @@ fn show(app: &App, page: &str) {
             app.set_view("settings".into());
             app.set_nav_key("".into());
             app.set_settings_tab(0);
-            app.set_output_info("MacBook Pro Speakers · 48 kHz".into());
+            app.set_output_name("MacBook Pro Speakers".into());
+            app.set_output_details("Built-in · 48 kHz".into());
             app.set_cache_info("1.2 GB of 20 GB used, 312 tracks".into());
         }
         "dsp" => {

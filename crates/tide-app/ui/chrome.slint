@@ -2764,29 +2764,34 @@ export component PlayerBar inherits Rectangle {
 
     dev-popup := PopupWindow {
         x: max(8px, root.width - 20px - 132px - 12px - 292px);
-        y: -58px;
-        width: 250px;
-        height: 62px;
+        y: -self.height + 4px;
+        width: min(292px, root.width - 16px);
+        height: output-layout.preferred-height;
         Rectangle {
             background: #1c1c1c;
             border-radius: 10px;
             border-width: 1px;
             border-color: #2a2a2a;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
-                alignment: center;
+            output-layout := VerticalLayout {
+                padding: 14px;
+                spacing: 5px;
                 Text {
-                    text: "Sound output";
+                    text: "Audio output";
                     color: Theme.text-secondary;
                     font-size: 12px;
                 }
-
                 Text {
-                    text: App.output-info;
+                    text: App.output-name;
                     color: Theme.text;
-                    font-size: 14px;
-                    overflow: elide;
+                    font-size: 15px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                if App.output-details != "": Text {
+                    text: App.output-details;
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
             }
         }
