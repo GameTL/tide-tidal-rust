@@ -235,3 +235,36 @@ fn the_one_row_player_bar_keeps_repeat_and_queue_apart() {
         }
     }
 }
+
+#[test]
+fn volume_button_opens_output_with_mute_and_live_volume() {
+    let (ui, log) = setup();
+    let app = ui.global::<App>();
+    let win = ui.window();
+    resize(win, 1200., 800.);
+    app.set_output_name("Desktop DAC".into());
+    app.set_output_details("USB · 24-bit 96 kHz".into());
+    app.set_source_format(SourceFormat {
+        depth: "24-bit".into(),
+        rate: "96 kHz".into(),
+        bitrate: "2905 kbps".into(),
+    });
+    app.set_format_visible(true);
+    app.set_format_revision(1);
+    app.on_toggle_mute({
+        let log = log.clone();
+        move || log.borrow_mut().push("mute".into())
+    });
+    app.on_set_volume({
+        let log = log.clone();
+        move |v| log.borrow_mut().push(format!("volume {v:.1}"))
+    });
+    tick();
+    // The passive notification must not capture a click or replace the popup.
+    click(win, 918., 752.);
+    tick();
+    click(win, 803., 673.);
+    assert_eq!(take(&log), ["mute"]);
+    click(win, 915., 673.);
+    assert!(take(&log).contains(&"volume 0.5".to_owned()));
+}

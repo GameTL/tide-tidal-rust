@@ -19,7 +19,7 @@ use tide_api::{
     Section,
     TidalService, TrackItem,
 };
-use tide_audio::{AudioPlayer, Loudness, Normalization, TrackQueueItem};
+use tide_audio::{AudioPlayer, FormatInfo, Loudness, Normalization, TrackQueueItem};
 use tide_cache::{AudioCache, ImageCache, MetadataCache, PlaybackCursor, SavedPlayback};
 use tide_macos::{MacMediaControls, MediaControlEvent};
 
@@ -41,6 +41,20 @@ const KEEP_OFFLINE_MIN_PLAYS: u32 = 2;
 const IDLE_TICKS_BEFORE_RELEASE: u32 = 12;
 /// How long the app waits for the browser to come back from a login.
 const LOGIN_WAIT: Duration = Duration::from_secs(600);
+
+fn source_readout(format: FormatInfo) -> crate::SourceFormat {
+    crate::SourceFormat {
+        rate: crate::signal::khz(format.sample_rate).into(),
+        depth: match format.bits_per_sample {
+            0 => "AAC".into(),
+            bits => format!("{bits}-bit").into(),
+        },
+        bitrate: match format.bitrate_kbps {
+            0 => "".into(),
+            kbps => format!("{kbps} kbps").into(),
+        },
+    }
+}
 
 fn gb_to_bytes(gb: f64) -> u64 {
     (gb.clamp(0.1, 4096.0) * 1024.0 * 1024.0 * 1024.0) as u64
@@ -191,6 +205,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_format_shows_measured_values_without_inventing_missing_ones() {
+        let pcm = source_readout(FormatInfo {
+            sample_rate: 88_200,
+            bits_per_sample: 24,
+            bitrate_kbps: 2186,
+        });
+        assert_eq!(pcm.rate, "88.2 kHz");
+        assert_eq!(pcm.depth, "24-bit");
+        assert_eq!(pcm.bitrate, "2186 kbps");
+        let streaming = source_readout(FormatInfo {
+            sample_rate: 44_100,
+            bits_per_sample: 0,
+            bitrate_kbps: 0,
+        });
+        assert_eq!(streaming.depth, "AAC");
+        assert!(streaming.bitrate.is_empty());
+    }
 
     #[test]
     fn playlist_summary_reads_like_the_official_header() {
@@ -1328,6 +1361,39 @@ impl Ctx {
 
     fn audio_quality_key(&self) -> String {
         self.settings.read().unwrap().quality.to_uppercase()
+    }
+
+    /// Remember what the decoder actually opened, independently for each
+    /// quality. An API manifest can have defaults or describe a different file.
+    fn play_audio(
+        &self,
+        item: TrackQueueItem,
+        start: Duration,
+        quality: &str,
+        generation: u64,
+    ) -> Result<(), tide_audio::AudioError> {
+        let key = format!("audio-format:{quality}:{}", item.id);
+        let history = self
+            .meta
+            .get_json(&key)
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let current = || self.play_gen.load(Ordering::SeqCst) == generation;
+        let mut probed = None;
+        self.player.play_track_at_if(item, start, history, current, |format| {
+            probed = Some(format);
+            on_ui(move |ui| {
+                if ui.ctx.play_gen.load(Ordering::SeqCst) == generation {
+                    ui.show_source_format(format);
+                }
+            });
+        })?;
+        if let Some(format) = probed
+            && history != Some(format)
+            && let Ok(json) = serde_json::to_string(&format)
+        {
+            let _ = self.meta.put_json(&key, &json);
+        }
+        Ok(())
     }
 
     /// TIDAL's loudness measurements for a track, as remembered from its stream lookup.
@@ -8824,11 +8890,40 @@ impl Ui {
         });
     }
 
+    /// A format change is rare. Updating the average bitrate as a download
+    /// finishes must not cause another notification or interrupt playback.
+    fn show_source_format(&self, format: FormatInfo) {
+        let app = self.app();
+        let previous = app.get_source_format();
+        let next = source_readout(format);
+        let changed = !previous.rate.is_empty()
+            && (previous.rate != next.rate || previous.depth != next.depth);
+        app.set_source_format(next);
+        if !changed {
+            return;
+        }
+        app.set_previous_format(previous);
+        app.set_reduce_motion(crate::platform::reduce_motion());
+        let revision = app.get_format_revision().wrapping_add(1);
+        app.set_format_revision(revision);
+        app.set_format_visible(true);
+        let weak = self.win.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1800), move || {
+            if let Some(win) = weak.upgrade() {
+                let app = win.global::<App>();
+                if app.get_format_revision() == revision {
+                    app.set_format_visible(false);
+                }
+            }
+        });
+    }
+
     fn present_format(&self) {
         let app = self.app();
         let Some(format) = self.ctx.player.format_info() else {
             return;
         };
+        self.show_source_format(format);
         let khz = format.sample_rate as f32 / 1000.0;
         if format.bits_per_sample == 0 {
             // Lossy streams only come from the "Low" tier, which is AAC 320 kbps.
@@ -8868,6 +8963,9 @@ impl Ui {
         };
         if let Ok(mut st) = self.state.try_borrow_mut() {
             st.shown_bitrate = format.bitrate_kbps;
+            if !st.loading_track {
+                app.set_source_format(source_readout(format));
+            }
         }
         let path = signal_path(
             format,
@@ -8931,6 +9029,10 @@ impl Ui {
         let generation = self.ctx.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.ctx.player.pause();
         self.ctx.player.clear_queue();
+        self.app().set_format_visible(false);
+        if let Some(previous) = self.ctx.player.format_info() {
+            self.app().set_source_format(source_readout(previous));
+        }
         self.ctx
             .desired_elapsed_ms
             .store(start_at.as_millis() as u64, Ordering::Relaxed);
@@ -9006,7 +9108,9 @@ impl Ui {
                     let player_ctx = ctx.clone();
                     let t_play = std::time::Instant::now();
                     let play_res = tokio::task::spawn_blocking(move || {
-                        player_ctx.player.play_track_at(item, start_at).map_err(|e| e.to_string())
+                        player_ctx
+                            .play_audio(item, start_at, &quality, generation)
+                            .map_err(|e| e.to_string())
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
@@ -9016,8 +9120,13 @@ impl Ui {
                 Ok(_) => return, // superseded by a newer request
                 Err(e) => Err(e),
             };
-            let _ = ctx.meta.upsert_track(&track);
-            let _ = ctx.meta.record_play(&track.id);
+            if ctx.play_gen.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if result.is_ok() {
+                let _ = ctx.meta.upsert_track(&track);
+                let _ = ctx.meta.record_play(&track.id);
+            }
             on_ui(move |ui| {
                 if ui.ctx.play_gen.load(Ordering::SeqCst) != generation {
                     return;
@@ -9051,6 +9160,8 @@ impl Ui {
                     }
                     Err(e) => {
                         tracing::error!(track_id = %track.id, total_buffering_ms, "Could not play {}: {e}", track.title);
+                        app.set_format_visible(false);
+                        app.set_source_format(Default::default());
                         app.set_np_artist(format!("Couldn't play this track ({e})").into());
                     }
                 }
@@ -9224,11 +9335,17 @@ impl Ui {
             duration: Duration::from_secs(track.duration_secs as u64),
             loudness: self.ctx.known_loudness(&track.id).flatten(),
         };
+        let generation = self.ctx.play_gen.load(Ordering::SeqCst);
         self.spawn(move |ctx| async move {
-            let play = tokio::task::spawn_blocking(move || ctx.player.play_track_at(item, to))
-                .await
-                .unwrap_or_else(|e| Err(tide_audio::AudioError::Decoder(e.to_string())));
+            let play = tokio::task::spawn_blocking(move || {
+                ctx.play_audio(item, to, &quality, generation)
+            })
+            .await
+            .unwrap_or_else(|e| Err(tide_audio::AudioError::Decoder(e.to_string())));
             on_ui(move |ui| {
+                if ui.ctx.play_gen.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 if play.is_err() {
                     ui.state.borrow_mut().playable_gen = 0;
                     return;
@@ -9468,6 +9585,19 @@ impl Ui {
             }
             self.present_current();
             self.present_format();
+            // A gapless handover bypasses play_audio. Remember its verified
+            // source too, so the next manual start can use the same history.
+            if let (Some(id), Some(format)) = (
+                self.ctx.player.current_id(),
+                self.ctx.player.format_info(),
+            ) {
+                let quality = self.ctx.audio_quality_key();
+                self.spawn(move |ctx| async move {
+                    if let Ok(json) = serde_json::to_string(&format) {
+                        let _ = ctx.meta.put_json(&format!("audio-format:{quality}:{id}"), &json);
+                    }
+                });
+            }
             self.ctx.with_media(|m| {
                 let _ = m.set_playback_state(
                     self.ctx.player.is_playing(),
