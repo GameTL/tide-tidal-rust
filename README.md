@@ -67,7 +67,9 @@ and in-app updates are macOS-only for now.
 - Music videos: search, a Videos tab on each artist page, and a quality
   selector
 - Seek, shuffle, repeat and gapless hand-over to the next track
-- Synced lyrics in the full-screen now-playing view
+- Synced lyrics and the play queue in Now Playing. Select rows with Shift or
+  ⌘/Ctrl and drag them together. Click a cover or double-click a row to play.
+  History keeps up to 1,000 previous tracks across queue changes.
 - Local cache: library metadata, artwork and audio stay on disk, so played
   music starts without touching the network
 - macOS media keys and Now Playing integration
@@ -118,6 +120,11 @@ one second. Both runs use the real UI at the same window size, replace 48
 synthetic covers and alternate between the artwork grid and settings.
 
 ### Desktop typography
+
+In **Settings → General → Display → Interface font**, choose Default, [Inter](https://github.com/rsms/inter),
+or SF Pro. TIDE includes Inter. SF Pro uses a locally installed copy, including
+on Linux. If SF Pro is unavailable, TIDE uses Inter until you install SF Pro
+and restart the app.
 
 For the desktop client's Nationale font, extract the `Fonts` folder from the
 [TIDAL press kit](https://tidal.com/press) into `crates/tide-app/fonts`, or

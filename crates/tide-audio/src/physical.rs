@@ -24,6 +24,11 @@ pub struct Physical {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn current() -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn read(_rate: u32) -> Option<Physical> {
     None
 }
@@ -34,7 +39,7 @@ pub fn set(_rate: u32, _bits: u32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{read, set};
+pub use macos::{current, read, set};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -148,14 +153,25 @@ mod macos {
         (status == 0).then_some(items)
     }
 
+    fn active_stream() -> Option<(u32, Format)> {
+        let device = *read_all::<u32>(SYSTEM_OBJECT, DEFAULT_OUTPUT, GLOBAL)?.first()?;
+        let stream = *read_all::<u32>(device, STREAMS, OUTPUT)?.first()?;
+        let current = *read_all::<Format>(stream, PHYSICAL_FORMAT, GLOBAL)?.first()?;
+        Some((stream, current))
+    }
+
+    /// Read back just the active format, without enumerating capabilities.
+    pub fn current() -> Option<(u32, u32)> {
+        let (_, format) = active_stream()?;
+        Some((format.sample_rate.round() as u32, format.bits))
+    }
+
     /// The default output's first stream, its format, and the formats it
     /// could run at `rate` instead.
     // ponytail: only the first output stream is looked at; a device that
     // splits its channels over several streams needs each one set.
     fn stream(rate: u32) -> Option<(u32, Format, Vec<Format>)> {
-        let device = *read_all::<u32>(SYSTEM_OBJECT, DEFAULT_OUTPUT, GLOBAL)?.first()?;
-        let stream = *read_all::<u32>(device, STREAMS, OUTPUT)?.first()?;
-        let current = *read_all::<Format>(stream, PHYSICAL_FORMAT, GLOBAL)?.first()?;
+        let (stream, current) = active_stream()?;
         let rate = f64::from(rate);
         let offered = read_all::<RangedFormat>(stream, PHYSICAL_FORMATS, GLOBAL)?
             .into_iter()
@@ -214,7 +230,7 @@ mod macos {
             return false;
         }
         for _ in 0..50 {
-            if read(rate).is_some_and(|now| now.bits == bits) {
+            if current() == Some((rate, bits)) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));

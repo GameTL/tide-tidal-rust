@@ -25,8 +25,9 @@ component Row inherits Rectangle {
     // Phone width: the controls go under the text, at the right. (By the
     // page's width: the row's own would depend on its padding.)
     property <bool> stacked: App.pane-width < 520px;
-    min-height: 82px;
-    VerticalLayout {
+    height: max(82px, labels.preferred-height);
+    labels := VerticalLayout {
+        width: 100%;
         alignment: center;
         spacing: 6px;
         padding-right: root.stacked ? 0px : root.controls-width;
@@ -505,8 +506,9 @@ export component SettingsView inherits Rectangle {
 
                 Card {
                     Row {
-                        title: "Sound output";
-                        detail: App.output-info;
+                        title: "Audio output";
+                        detail: App.output-name + (App.output-details == "" ? "" : "\n" + App.output-details);
+                        controls-width: 0px;
                         has-controls: false;
                     }
 
@@ -646,6 +648,53 @@ export component SettingsView inherits Rectangle {
                 }
 
                 Card {
+                    Row {
+                        title: "Interface font";
+                        controls-width: 262px;
+                        detail: App.font-choice == "sf-pro" && App.sf-family == ""
+                            ? "Using Inter. Install SF Pro and restart TIDE to use it."
+                            : "Applies to the entire app.";
+                        HorizontalLayout {
+                            x: parent.width - self.width;
+                            width: min(240px, parent.width);
+                            height: 38px;
+                            spacing: 6px;
+                            for option in [
+                                { key: "default", name: "Default" },
+                                { key: "inter", name: "Inter" },
+                                { key: "sf-pro", name: "SF Pro" },
+                            ]: Rectangle {
+                                border-radius: 19px;
+                                property <bool> active: App.font-choice == option.key;
+                                background: active ? white : area.has-hover || focus.has-focus ? #323235 : #1f1f22;
+                                accessible-role: radio-button;
+                                accessible-label: option.name;
+                                accessible-checked: active;
+                                accessible-action-default => { App.choose-font(option.key); }
+                                focus := FocusScope {
+                                    key-pressed(event) => {
+                                        if (event.text == Key.Space || event.text == Key.Return) {
+                                            App.choose-font(option.key);
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                                area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { App.choose-font(option.key); }
+                                }
+                                Text {
+                                    text: option.name;
+                                    color: parent.active ? black : white;
+                                    font-weight: 600;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
                     Row {
                         title: "BPM";
                         detail: "Show the tempo of each track in track lists (albums, playlists, My Tracks) when there is room.";
@@ -873,7 +922,23 @@ export component SettingsView inherits Rectangle {
                         title: "Your data";
                         has-controls: false;
                         detail: "Login tokens stay on this Mac in a file only your user can read. TIDE talks only to TIDAL's servers. See SECURITY.md.";
+                    }
+                    Row {
+                        title: "Inter";
+                        detail: "SIL Open Font License 1.1";
                         divider: false;
+                        license := SmallButton {
+                            property <bool> expanded;
+                            x: parent.width - self.width;
+                            text: self.expanded ? "Hide license" : "View license";
+                            clicked => { self.expanded = !self.expanded; }
+                        }
+                    }
+                    if license.expanded: Text {
+                        text: App.inter-license;
+                        color: Theme.text-secondary;
+                        font-size: 13px;
+                        wrap: word-wrap;
                     }
                 }
             }

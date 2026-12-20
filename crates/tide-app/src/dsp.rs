@@ -14,6 +14,7 @@ use tide_audio::eq::{self, Band, BandKind, EqProfile, MAX_BANDS};
 
 use super::{Ui, on_ui};
 use crate::alerts::notice;
+use crate::search::SearchQuery;
 use crate::signal::khz;
 use crate::{EqBand, EqHit, UpsampleOption};
 
@@ -476,14 +477,11 @@ fn autoeq_file_url(entry: &AutoEqEntry) -> String {
 }
 
 fn autoeq_matches(entries: &[AutoEqEntry], query: &str) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+    let query = SearchQuery::new(query);
     entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            let hay = format!("{} {}", e.name, e.source).to_lowercase();
-            words.iter().all(|w| hay.contains(w))
-        })
+        .filter(|(_, e)| query.matches([e.name.as_str(), e.source.as_str()]))
         .map(|(i, _)| i)
         .take(AUTOEQ_SHOWN)
         .collect()
@@ -1595,6 +1593,7 @@ mod tests {
             "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/oratory1990/over-ear/Sennheiser%20HD%20660S2/Sennheiser%20HD%20660S2%20ParametricEQ.txt"
         );
         assert_eq!(autoeq_matches(&entries, "660s2 oratory"), vec![1]);
+        assert_eq!(autoeq_matches(&entries, "ORTRY 660"), vec![1]);
         assert_eq!(autoeq_matches(&entries, ""), vec![0, 1]);
         assert!(autoeq_matches(&entries, "focal").is_empty());
     }

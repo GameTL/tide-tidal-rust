@@ -1728,33 +1728,26 @@ impl ApiHandle {
         }
     }
 
+    async fn search(&self, query: &str, types: &str, limit: u32) -> Result<Value, ApiError> {
+        self.get(
+            &format!("{V1}/search"),
+            &[("query", query), ("types", types), ("limit", &limit.to_string())],
+        )
+        .await
+    }
+
     pub async fn search_tracks(&self, query: &str) -> Result<Vec<TrackItem>, ApiError> {
-        let v = self
-            .get(
-                &format!("{V1}/search"),
-                &[("query", query), ("types", "TRACKS"), ("limit", "50")],
-            )
-            .await?;
+        let v = self.search(query, "TRACKS", 50).await?;
         Ok(v.get("tracks").map(parse_track_list).unwrap_or_default())
     }
 
     pub async fn search_videos(&self, query: &str) -> Result<Vec<Card>, ApiError> {
-        let data = self
-            .get(
-                &format!("{V1}/search"),
-                &[("query", query), ("types", "VIDEOS"), ("limit", "50")],
-            )
-            .await?;
+        let data = self.search(query, "VIDEOS", 50).await?;
         Ok(parse_video_list(&data["videos"], self.user_id))
     }
 
     pub async fn search_albums(&self, query: &str) -> Result<Vec<Card>, ApiError> {
-        let data = self
-            .get(
-                &format!("{V1}/search"),
-                &[("query", query), ("types", "ALBUMS"), ("limit", "50")],
-            )
-            .await?;
+        let data = self.search(query, "ALBUMS", 50).await?;
         Ok(data["albums"]["items"]
             .as_array()
             .into_iter()
@@ -1764,12 +1757,7 @@ impl ApiHandle {
     }
 
     pub async fn search_playlists(&self, query: &str) -> Result<Vec<Card>, ApiError> {
-        let data = self
-            .get(
-                &format!("{V1}/search"),
-                &[("query", query), ("types", "PLAYLISTS"), ("limit", "50")],
-            )
-            .await?;
+        let data = self.search(query, "PLAYLISTS", 50).await?;
         Ok(data["playlists"]["items"]
             .as_array()
             .into_iter()
@@ -1809,16 +1797,7 @@ impl ApiHandle {
     }
 
     pub async fn search_catalog(&self, query: &str) -> Result<Vec<Card>, ApiError> {
-        let data = self
-            .get(
-                &format!("{V1}/search"),
-                &[
-                    ("query", query),
-                    ("types", "ARTISTS,ALBUMS"),
-                    ("limit", "3"),
-                ],
-            )
-            .await?;
+        let data = self.search(query, "ARTISTS,ALBUMS", 3).await?;
         Ok([("artists", "ARTIST"), ("albums", "ALBUM")]
             .into_iter()
             .flat_map(|(key, kind)| {

@@ -27,6 +27,14 @@ export struct TrackData {
     fresh: bool,
 }
 
+// Queue positions, independent of track IDs (a song can appear twice).
+export struct QueueSelection {
+    anchor: int,
+    rows: [int],
+    remaining: [int],
+    marked: [bool],
+}
+
 export enum TrackSortColumn { position, title, artist, album, date-added, duration, bpm }
 
 export struct CardData {
@@ -61,6 +69,12 @@ export struct SectionData {
     layout: string, // shortcuts | cards | rows | tracks | tiles | links
     cards: [CardData],
     tracks: [TrackData],
+}
+
+export struct SourceFormat {
+    rate: string,
+    depth: string,
+    bitrate: string,
 }
 
 export struct SignalStage {
@@ -214,7 +228,7 @@ export global App {
     in property <string> verification-url: "";
     in property <string> auth-status: "";
 
-    // Navigation. view: home | tracks | detail | grid | search | queue | stub | modules | feed
+    // Navigation. view: home | tracks | detail | grid | search | stub | modules | feed
     in property <string> view: "home";
     in property <string> nav-key: "home";
     // Home For you / Staff Picks / Uploads. Changing it does not add history.
@@ -457,6 +471,10 @@ export global App {
     in property <bool> show-collection;
     // Sidebar key letters drawn white (Settings); ⌘ held shows them anyway.
     in property <bool> show-key-letters: true;
+    in property <string> font-choice: "default";
+    in property <string> sf-family;
+    in property <string> inter-license;
+    callback choose-font(string);
     // The BPM column of track lists (Settings, and the column's own heading).
     in property <bool> show-audio-metadata;
 
@@ -575,7 +593,13 @@ export global App {
     }
     in property <string> quality-label: "";
     in property <string> quality-tier: "max"; // max | lossless | high
-    in property <string> output-info: "";
+    in property <string> output-name: "System Default";
+    in property <string> output-details: "";
+    in property <SourceFormat> source-format;
+    in property <SourceFormat> previous-format;
+    in property <bool> format-visible;
+    in property <bool> reduce-motion;
+    in property <int> format-revision;
     // Signal path (bit-perfect indicator)
     in property <string> signal-quality: ""; // "" | enhanced | max | lossless | high | low
     in property <string> signal-title: "";
@@ -703,6 +727,15 @@ export global App {
     in property <bool> np-scroll-touching: false;
     // Upcoming tracks in play order (after the track currently playing).
     in property <[TrackData]> np-queue;
+    in-out property <QueueSelection> queue-selection;
+    in-out property <bool> queue-dragging;
+    in property <int> queue-revision;
+    in property <bool> queue-history;
+    in property <int> queue-history-count;
+    callback toggle-queue-history();
+    callback select-queue-row(QueueSelection, int, int, bool, bool) -> QueueSelection;
+    // Insert the selected rows before this index in the remaining list.
+    callback reorder-queue([int], int);
     // Jump to row `index` of `np-queue`, keeping the rest of the queue intact.
     callback play-queue-index(int);
     // Lazily load cover artwork for visible rows [first, first + count) of `np-queue`.

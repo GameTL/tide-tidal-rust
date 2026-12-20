@@ -1594,7 +1594,7 @@ export component TopBar inherits Rectangle {
         height: 39px;
         border-radius: 19.5px;
         background: root.glass ? @conic-gradient(#474c5301 0deg, #ffffff18 360deg) : Theme.pill;
-        // Chevron size, weight, spacing and colours measured from the official client.
+        // Brackets mirror the Back and Forward shortcut keys.
         HorizontalLayout {
             alignment: center;
             IconButton {
@@ -2291,6 +2291,81 @@ component Scrubber inherits Rectangle {
     }
 }
 
+// The slot stays the same width throughout the tick. Only values that
+// changed travel through it, so the other numbers stay still.
+component FormatSlot inherits Rectangle {
+    in property <string> before;
+    in property <string> after;
+    in property <float> progress;
+    property <float> phase: before == after || before == "" ? 1 : progress;
+    width: max(old.preferred-width, new-value.preferred-width);
+    height: 19px;
+    clip: true;
+    old := Text {
+        text: root.before;
+        y: -root.height * root.phase;
+        height: root.height;
+        vertical-alignment: center;
+        color: Theme.text-secondary;
+        font-size: 13px;
+        font-weight: Theme.demibold;
+    }
+    new-value := Text {
+        text: root.after;
+        y: root.height * (1 - root.phase);
+        height: root.height;
+        vertical-alignment: center;
+        color: Theme.text;
+        font-size: 13px;
+        font-weight: Theme.demibold;
+    }
+}
+
+// A passive overlay. It never takes focus or captures a click on the player.
+component FormatNotice inherits Rectangle {
+    property <int> revision: App.format-revision;
+    property <duration> epoch;
+    changed revision => { self.epoch = animation-tick(); }
+    property <float> t: App.format-visible && !App.reduce-motion
+        ? clamp((animation-tick() - root.epoch - 75ms) / 220ms, 0, 1) : 1;
+    property <float> tick: 1 - (1 - t) * (1 - t) * (1 - t);
+    opacity: App.format-visible ? 1 : 0;
+    animate opacity { duration: 135ms; easing: ease-out; }
+    width: values.preferred-width;
+    height: 37px;
+    background: Theme.surface-hover;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: #ffffff20;
+    values := HorizontalLayout {
+        y: (parent.height - self.height) / 2;
+        height: 19px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Icon {
+            source: @image-url("icons/music.svg");
+            size: 15px;
+            tint: Theme.text-secondary;
+        }
+        FormatSlot {
+            before: App.previous-format.depth;
+            after: App.source-format.depth;
+            progress: root.tick;
+        }
+        FormatSlot {
+            before: App.previous-format.rate;
+            after: App.source-format.rate;
+            progress: root.tick;
+        }
+        if App.source-format.bitrate != "": FormatSlot {
+            before: App.previous-format.bitrate;
+            after: App.source-format.bitrate;
+            progress: root.tick;
+        }
+    }
+}
+
 export component PlayerBar inherits Rectangle {
     in property <bool> overlay: false;
     property <bool> compact: root.width < 960px;
@@ -2607,7 +2682,7 @@ export component PlayerBar inherits Rectangle {
         }
     }
 
-    // Right: queue, output, volume, DSP, now playing, quality. Compact, a
+    // Right: queue, volume and output, DSP, now playing, quality. Compact, a
     // row below the scrubber; in Now Playing (overlay) that row spreads to
     // the corners, the buttons left and the quality right.
     property <bool> corners: root.overlay && root.compact;
@@ -2630,29 +2705,27 @@ export component PlayerBar inherits Rectangle {
                     accessible-label: "Play queue";
                     icon: @image-url("icons/queue.svg");
                     size: 18px;
+                    enabled: App.has-track || App.video-active;
                     tint: (App.video-open ? App.video-similar-open
-                        : App.show-now-playing ? App.show-queue
-                        : App.nav-key == "queue") ? Theme.text : Theme.text-secondary;
+                        : App.show-now-playing && App.show-queue) ? Theme.text : Theme.text-secondary;
                     clicked => {
                         if (App.video-open) {
                             App.video-similar-open = !App.video-similar-open;
                         } else if (App.show-now-playing) {
                             App.toggle-np-queue();
                         } else {
-                            App.navigate("queue");
+                            if (!App.video-active) {
+                                App.set-np-mode(1);
+                            }
+                            App.open-now-playing();
                         }
                     }
                 }
 
-                dev := IconButton {
-                    icon: @image-url("icons/device.svg");
-                    size: 18px;
-                    clicked => {
-                        dev-popup.show();
-                    }
-                }
-
                 vol := IconButton {
+                    accessible-role: button;
+                    accessible-label: "Volume and audio output";
+                    accessible-action-default => { vol-popup.show(); }
                     icon: App.muted || App.volume == 0 ? @image-url("icons/volume-x.svg") : @image-url("icons/volume.svg");
                     size: 18px;
                     clicked => {
@@ -2722,71 +2795,80 @@ export component PlayerBar inherits Rectangle {
         }
     }
 
-    vol-popup := PopupWindow {
-        x: max(8px, root.width - 20px - 132px - 12px - 232px);
-        y: -44px;
-        width: 220px;
-        height: 48px;
-        close-policy: close-on-click-outside;
-        Rectangle {
-            background: #1c1c1c;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: #2a2a2a;
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 16px;
-                spacing: 6px;
-                VerticalLayout {
-                    alignment: center;
-                    IconButton {
-                        icon: App.muted || App.volume == 0 ? @image-url("icons/volume-x.svg") : @image-url("icons/volume.svg");
-                        size: 18px;
-                        clicked => {
-                            App.toggle-mute();
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    Slider {
-                        value: App.muted ? 0 : App.volume;
-                        live: true;
-                        changed(v) => {
-                            App.set-volume(v);
-                        }
-                    }
-                }
-            }
-        }
+    property <length> volume-center: vol.absolute-position.x - root.absolute-position.x + vol.width / 2;
+    FormatNotice {
+        // Leave the phone's title and artist, or the wide Minimize button, clear.
+        x: clamp(root.volume-center - self.width / 2, 8px, root.width - self.width
+            - (root.overlay && !root.compact ? 136px : 8px));
+        y: -self.height - (root.overlay && App.phone-layout ? 80px : 6px);
     }
 
-    dev-popup := PopupWindow {
-        x: max(8px, root.width - 20px - 132px - 12px - 292px);
-        y: -58px;
-        width: 250px;
-        height: 62px;
+    vol-popup := PopupWindow {
+        x: clamp(root.volume-center - self.width / 2, 8px, root.width - self.width - 8px);
+        y: -self.height - 6px;
+        width: min(292px, root.width - 16px);
+        height: output-layout.preferred-height;
+        close-policy: close-on-click-outside;
         Rectangle {
-            background: #1c1c1c;
+            background: Theme.surface-hover;
             border-radius: 10px;
             border-width: 1px;
-            border-color: #2a2a2a;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
-                alignment: center;
+            border-color: #ffffff20;
+            output-layout := VerticalLayout {
+                padding: 14px;
+                padding-bottom: 8px;
+                spacing: 5px;
                 Text {
-                    text: "Sound output";
+                    text: "Audio output";
                     color: Theme.text-secondary;
                     font-size: 12px;
                 }
-
                 Text {
-                    text: App.output-info;
+                    text: App.output-name;
                     color: Theme.text;
-                    font-size: 14px;
-                    overflow: elide;
+                    font-size: 15px;
+                    font-weight: Theme.demibold;
+                    wrap: word-wrap;
+                }
+                if App.output-details != "": Text {
+                    text: App.output-details;
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                if App.has-track && App.source-format.rate != "": Text {
+                    text: "Source · " + App.source-format.depth + " " + App.source-format.rate
+                        + (App.source-format.bitrate == "" ? "" : " · " + App.source-format.bitrate);
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    IconButton {
+                        accessible-role: button;
+                        accessible-label: App.muted ? "Unmute" : "Mute";
+                        accessible-action-default => { App.toggle-mute(); }
+                        icon: App.muted || App.volume == 0 ? @image-url("icons/volume-x.svg") : @image-url("icons/volume.svg");
+                        size: 18px;
+                        clicked => { App.toggle-mute(); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Slider {
+                            value: App.muted ? 0 : App.volume;
+                            live: true;
+                            changed(v) => { App.set-volume(v); }
+                        }
+                    }
+                    Text {
+                        width: 38px;
+                        text: round((App.muted ? 0 : App.volume) * 100) + "%";
+                        color: Theme.text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
                 }
             }
         }

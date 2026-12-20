@@ -254,7 +254,7 @@ fn now_playing_arrangements_render() {
         app.set_show_lyrics(false);
         let queue = shoot(&ui, &format!("np-wide-queue-{g}"));
         // Scroll the queue mid-row (-85px) so bright album covers straddle both
-        // the top (y≈215) and bottom (y≈725) list boundaries, verifying smooth
+        // the top (y≈188) and bottom (y≈744) list boundaries, verifying smooth
         // edge fade with zero hard cut-off.
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: LogicalPosition::new(980., 440.),
@@ -287,11 +287,11 @@ fn now_playing_arrangements_render() {
         // is the gap between art and column, i.e. background.
         assert_ne!(at(&lyrics, 720., 420.), at(&centred, 720., 420.));
         assert_ne!(at(&queue, 720., 420.), at(&centred, 720., 420.));
-        // Queue sits borderless aligned with the artwork (not high under the
+        // Queue sits borderless alongside the artwork (not high under the
         // header; x=1200 clears the centred artwork's 60px drop shadow).
         assert_eq!(at(&queue, 1200., 120.), at(&centred, 1200., 120.));
-        assert_ne!(at(&queue, 785., 245.), at(&centred, 785., 245.));
-        // Compare cover column (x=785) against the adjacent backdrop gap (x=745)
+        assert_ne!(at(&queue, 804., 219.), at(&centred, 804., 219.));
+        // Compare cover column (x=804) against the adjacent backdrop gap (x=765)
         // in the same scrolled frame: both edges dissolve into the backdrop while
         // the middle cover stays crisp.
         let diff = |a: (u8, u8, u8), b: (u8, u8, u8)| -> i32 {
@@ -299,9 +299,9 @@ fn now_playing_arrangements_render() {
                 + (a.1 as i32 - b.1 as i32).abs()
                 + (a.2 as i32 - b.2 as i32).abs()
         };
-        let top_edge_diff = diff(at(&queue_scrolled, 785., 216.), at(&queue_scrolled, 745., 216.));
-        let bot_edge_diff = diff(at(&queue_scrolled, 785., 724.), at(&queue_scrolled, 745., 724.));
-        let mid_cover_diff = diff(at(&queue_scrolled, 785., 450.), at(&queue_scrolled, 745., 450.));
+        let top_edge_diff = diff(at(&queue_scrolled, 804., 189.), at(&queue_scrolled, 765., 189.));
+        let bot_edge_diff = diff(at(&queue_scrolled, 804., 743.), at(&queue_scrolled, 765., 743.));
+        let mid_cover_diff = diff(at(&queue_scrolled, 804., 450.), at(&queue_scrolled, 765., 450.));
         assert!(
             top_edge_diff < 22,
             "scrolled queue top edge hard-clipped ({g}: diff={top_edge_diff} vs mid={mid_cover_diff})"
@@ -464,15 +464,15 @@ fn now_playing_arrangements_render() {
             + (a.1 as i32 - b.1 as i32).abs()
             + (a.2 as i32 - b.2 as i32).abs()
     };
-    // At 1440x900: col-x ≈ 757, col-w = 560, side-fade ≈ 47 -> box spans
-    // roughly x=710..1364. Compare against the settled `lyrics_base` at the
+    // At 1440x900: col-x ≈ 774, col-w = 560, side-fade ≈ 47 -> box spans
+    // roughly x=727..1381. Compare against the settled `lyrics_base` at the
     // exact same coordinates (outside col-x..col-x+col-w, so identical backdrop
     // and artwork shadow) to isolate edge leakage from background gradients.
     let mut left_max = 0;
     let mut right_max = 0;
     for y in (260..680).step_by(12) {
-        left_max = left_max.max(diff(at(&swipe, 712., y as f32), at(&lyrics_base, 712., y as f32)));
-        right_max = right_max.max(diff(at(&swipe, 1362., y as f32), at(&lyrics_base, 1362., y as f32)));
+        left_max = left_max.max(diff(at(&swipe, 729., y as f32), at(&lyrics_base, 729., y as f32)));
+        right_max = right_max.max(diff(at(&swipe, 1379., y as f32), at(&lyrics_base, 1379., y as f32)));
     }
     assert!(
         left_max < 24,

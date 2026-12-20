@@ -7,6 +7,9 @@
 - feature: Animated album covers with a Settings toggle
 - feature: Bit-depth matching for bit-perfect playback
 - feature: Windows and Linux releases, Homebrew cask, and OS-aware download page
+- fix: No click on pause, on resume, or when the output changes mid-track
+- fix: Resuming, DSP changes and device changes wait for the output to settle, as new tracks do
+- perf: Shorter wait after a format change on a MacBook's own speakers
 - polish: Liquid Glass on TopBar and Now Playing chrome (`< >`, Search, Debug, Account) with matching frosted fallback
 - polish: Adaptive dark ink in Now Playing over bright album backdrops
 - polish: Soft 4-side edge fades on Lyrics and Queue scrolling and panel slides

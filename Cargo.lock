@@ -5831,7 +5831,7 @@ dependencies = [
 
 [[package]]
 name = "tide-api"
-version = "1.2.8"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5846,7 +5846,7 @@ dependencies = [
 
 [[package]]
 name = "tide-app"
-version = "1.2.8"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5854,6 +5854,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "dirs",
  "ed25519-dalek",
+ "fontique",
  "i-slint-backend-testing",
  "i-slint-renderer-skia",
  "image",
@@ -5881,7 +5882,7 @@ dependencies = [
 
 [[package]]
 name = "tide-audio"
-version = "1.2.8"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "cpal",
@@ -5895,7 +5896,7 @@ dependencies = [
 
 [[package]]
 name = "tide-cache"
-version = "1.2.8"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5911,7 +5912,7 @@ dependencies = [
 
 [[package]]
 name = "tide-macos"
-version = "1.2.8"
+version = "1.2.11"
 dependencies = [
  "anyhow",
  "block2 0.6.2",

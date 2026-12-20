@@ -1,5 +1,5 @@
 import { Palette } from "std-widgets.slint";
-import { App, Theme, TrackData, TrackSortColumn, CardData, SectionData, LyricLine, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption } from "common.slint";
+import { App, Theme, TrackData, QueueSelection, TrackSortColumn, CardData, SectionData, LyricLine, SourceFormat, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption } from "common.slint";
 import { Sidebar, TopBar, PlayerBar, PhoneDock, DebugPanel, ErrorAlert, UpdateToast, CreateDialog, EditPlaylistDialog, PlaylistDrop, DragChip } from "chrome.slint";
 import { HomeView, TracksView, GridView, StubView, NowPlayingView, LoginView, ModulesPage, CollectionView } from "views.slint";
 import { FeedView } from "feed.slint";
@@ -8,9 +8,10 @@ import { SettingsView } from "settings.slint";
 import { DspView } from "dsp.slint";
 import { ContextMenu } from "context-menu.slint";
 import { Typography } from "@typography";
+import "../assets/inter/Inter.ttf";
 import { DesktopMenu, WindowEdges } from "desktop-menu.slint";
 
-export { App, Theme, TrackData, TrackSortColumn, CardData, SectionData, LyricLine, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption }
+export { App, Theme, TrackData, QueueSelection, TrackSortColumn, CardData, SectionData, LyricLine, SourceFormat, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption }
 
 export component MainWindow inherits Window {
     title: "TIDE";
@@ -26,7 +27,9 @@ export component MainWindow inherits Window {
     preferred-height: 900px;
     background: Theme.bg;
     default-font-size: 15px;
-    default-font-family: Typography.family;
+    default-font-family: App.font-choice == "sf-pro" && App.sf-family != "" ? App.sf-family
+        : App.font-choice == "inter" || App.font-choice == "sf-pro" ? "Inter"
+        : Typography.family;
     // True while a text field holds keyboard focus. Read by the Space
     // shortcut, which runs before Slint routes the key.
     out property <bool> typing: TextInputInterface.text-input-focused;
@@ -199,7 +202,8 @@ export component MainWindow inherits Window {
                 shortcut: @keys(Escape);
                 enabled: !App.command-menu-open;
                 activated => {
-                    if (App.drag-active) { App.drag-cancel(); }
+                    if (App.queue-dragging) { App.queue-dragging = false; }
+                    else if (App.drag-active) { App.drag-cancel(); }
                     else if (App.create-kind != "") { App.create-kind = ""; }
                     else if (App.menu-open) { App.escape-menu(); }
                     else if (TextInputInterface.text-input-focused) { App.edit("blur"); }
@@ -341,7 +345,7 @@ export component MainWindow inherits Window {
                         y: App.view == "album" || App.view == "artist" ? 0px : 64px;
                         height: parent.height - self.y;
                         if App.view == "home": HomeView { }
-                        if App.view == "tracks" || App.view == "detail" || App.view == "album" || App.view == "artist" || App.view == "search" || App.view == "queue": TracksView { }
+                        if App.view == "tracks" || App.view == "detail" || App.view == "album" || App.view == "artist" || App.view == "search": TracksView { }
                         if App.view == "grid": GridView { }
                         if App.view == "modules": ModulesPage { }
                         if App.view == "feed": FeedView { }

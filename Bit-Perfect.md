@@ -55,9 +55,27 @@ TIDE keeps the device where it is and uses linear interpolation. Same if
 sample-rate matching is off, or the output is Bluetooth / AirPlay / virtual:
 the device is not re-clocked.
 
-## Gapless
+## Track changes
 
-A following track is only joined gaplessly when it wants the same device rate
-as the one playing, including this HCF fallback. 96 kHz then 48 kHz on a
-48 kHz DAC stay in one stream; 96 kHz then 88.2 kHz re-clocks (44.1 family)
-and is not joined.
+TIDE remembers each track's format per quality setting and checks it against
+the loaded audio. Gapless playback and crossfade require the same **output
+sample rate and bit depth**, accounting for the device's limits and DSP
+settings. A 96 kHz track followed by a 48 kHz track can stay in one stream
+on a 48 kHz DAC if both use the same output depth.
+
+When the output changes, TIDE feeds the device silence until it has processed
+100 ms at the new format (30 ms on a MacBook's own speakers, whose clock and
+amplifier were measured to be ready by then). On macOS it also checks the
+physical rate and depth when available. This holds for a new track, for
+resuming after the device was handed back, and for a DSP or device change in
+the middle of a track. The song stays at its position during this check.
+If the output fails to settle within 1.5 seconds, playback stops with an error.
+
+Pausing falls to silence over 5 ms, and starting in the middle of a track rises
+over 5 ms, so neither clicks. A track played from its beginning is bit-exact
+from the first sample.
+
+The volume button shows the output device, its format, the source format
+and volume controls. When the source rate or depth changes, the new values
+roll into view above the button. The source bitrate appears when the file
+size and duration are known. A bitrate change alone never delays playback.

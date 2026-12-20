@@ -249,6 +249,8 @@ fn fill(app: &App) {
 }
 
 fn show(app: &App, page: &str) {
+    app.set_show_now_playing(page == "queue");
+    app.set_show_queue(page == "queue");
     app.set_scroll_y(0.);
     app.set_page_has_cover(false);
     app.set_page_card(CardData::default());
@@ -352,17 +354,14 @@ fn show(app: &App, page: &str) {
             app.set_tracks(tracks(30));
         }
         "queue" => {
-            app.set_view("queue".into());
-            app.set_nav_key("queue".into());
-            app.set_page_title("Play queue".into());
-            app.set_tracks_show_date(false);
-            app.set_tracks(tracks(12));
+            app.set_np_queue(tracks(12));
         }
         "settings" => {
             app.set_view("settings".into());
             app.set_nav_key("".into());
             app.set_settings_tab(0);
-            app.set_output_info("MacBook Pro Speakers · 48 kHz".into());
+            app.set_output_name("MacBook Pro Speakers".into());
+            app.set_output_details("Built-in · 48 kHz".into());
             app.set_cache_info("1.2 GB of 20 GB used, 312 tracks".into());
         }
         "dsp" => {
@@ -423,9 +422,8 @@ fn pages_render_at_every_width() {
             for page in PAGES {
                 show(&app, page);
                 let shot = shoot(&ui, &format!("{w}-{page}-{g}"));
-                // The album, artist and DSP pages are drawn edge to edge
-                // (hero art, full-width wash): only the others are checked.
-                if !matches!(page, "album" | "artist")
+                // Hero art and the Now Playing backdrop fill the right edge.
+                if !matches!(page, "album" | "artist" | "queue")
                     && let Some(y) = right_edge_clear(&shot, w, h, app.get_dock_height())
                 {
                     cut.push(format!("{page} at {w}: something at the right edge, y {y}"));
