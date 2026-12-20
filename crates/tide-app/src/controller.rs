@@ -9178,7 +9178,8 @@ impl Ui {
             return;
         }
         let player = &self.ctx.player;
-        if player.is_playing() {
+        let was_playing = player.is_playing();
+        if was_playing {
             player.pause();
         } else if player.is_finished() || player.current_id().is_none() {
             if self.current_track().is_some() {
@@ -9197,10 +9198,17 @@ impl Ui {
                 self.play_all(false);
             }
             return;
+        } else if player.is_released() {
+            // Taking the device back takes a moment: not on the UI thread.
+            self.spawn(|ctx| async move {
+                let _ = tokio::task::spawn_blocking(move || ctx.player.resume()).await;
+                on_ui(|ui| ui.present_signal());
+            });
         } else {
             player.resume();
         }
-        let playing = player.is_playing();
+        // Pausing is immediate; a resume may still be taking the device back.
+        let playing = !was_playing;
         self.app().set_playing(playing);
         let elapsed = player.elapsed();
         self.ctx.with_media(|m| {

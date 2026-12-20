@@ -30,6 +30,8 @@ use thiserror::Error;
 use rt_lock::RtMutex;
 
 pub mod eq;
+#[cfg(test)]
+mod hardware_tests;
 mod physical;
 mod rt_lock;
 mod upsample;
@@ -258,6 +260,22 @@ pub struct OutputInfo {
     pub bit_depth: u32,
     /// Depths the device offers at this rate, ascending.
     pub supported_depths: Vec<u32>,
+}
+
+impl OutputInfo {
+    /// Silence to play at a new format before the music, for a DAC that
+    /// reports it before its clock has locked.
+    fn settle_ms(&self) -> u64 {
+        // Measured on a MacBook Pro's speakers: CoreAudio spends ~285 ms
+        // re-clocking, and then the clock is true to within 15 µs from the
+        // first cycle on. A few blocks confirm it. Others (the headphone
+        // jack included) are unmeasured and keep the longer wait.
+        if self.id.ends_with("BuiltInSpeakerDevice") {
+            30
+        } else {
+            100
+        }
+    }
 }
 
 impl Default for OutputInfo {
@@ -892,8 +910,14 @@ struct Shared {
     /// Bumped every time the audible track changes on its own (gapless hand-over).
     serial: AtomicU64,
     device_rate: AtomicU32,
-    /// Clocked by the live callback while a new format settles.
+    /// Frames of silence the device took since its format last changed.
     silent_frames: AtomicU32,
+    /// The device was seen running at its current format for long enough.
+    /// Nothing is audible on a new stream or format before that.
+    settled: AtomicBool,
+    /// Keeps the output silent while it is re-clocked in the middle of a
+    /// track, without `playing` (what the listener asked for) changing.
+    holding: AtomicBool,
     /// Switch the device to each track's native rate when the output allows it.
     rate_matching: AtomicBool,
     /// Put the device back at the rate it had before TIDE changed it, on pause and quit.
@@ -920,6 +944,9 @@ struct Shared {
     /// Seconds each track blends into the next; 0 for off (plain gapless).
     crossfade_secs: AtomicU32,
     glitches: Glitches,
+    /// What the output callback really handed to CoreAudio.
+    #[cfg(test)]
+    trace: Mutex<hardware_tests::Trace>,
 }
 
 impl Shared {
@@ -965,7 +992,19 @@ impl Shared {
             self.silent_frames.store(0, Ordering::Relaxed);
             return false;
         }
-        self.silent_frames.load(Ordering::Relaxed) >= output.sample_rate / 10
+        let needed = u64::from(output.sample_rate) * output.settle_ms() / 1000;
+        u64::from(self.silent_frames.load(Ordering::Relaxed)) >= needed
+    }
+
+    /// The device is about to run differently: wait for it again.
+    fn unsettle(&self) {
+        self.settled.store(false, Ordering::Relaxed);
+        self.silent_frames.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the output callback may take samples from the queue.
+    fn audible(&self) -> bool {
+        self.playing.load(Ordering::Acquire) && !self.holding.load(Ordering::Acquire)
     }
 
     // Both gapless and crossfade must recheck the file and current DSP
@@ -998,6 +1037,8 @@ impl Shared {
             serial: AtomicU64::new(0),
             device_rate: AtomicU32::new(48_000),
             silent_frames: AtomicU32::new(0),
+            settled: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
             rate_matching: AtomicBool::new(true),
             restore_sample_rate: AtomicBool::new(true),
             upsample: AtomicU32::new(0),
@@ -1010,6 +1051,8 @@ impl Shared {
             normalize: AtomicU32::new(0),
             crossfade_secs: AtomicU32::new(0),
             glitches: Glitches::default(),
+            #[cfg(test)]
+            trace: Mutex::default(),
         }
     }
 }
@@ -1075,7 +1118,10 @@ impl GlitchReporter {
             }
             return;
         }
-        if self.last_report.is_some_and(|at| at.elapsed() < Self::EVERY) {
+        if self
+            .last_report
+            .is_some_and(|at| at.elapsed() < Self::EVERY)
+        {
             return;
         }
         let new_playing = playing - self.overloads_playing;
@@ -1261,6 +1307,74 @@ fn default_output_id() -> Option<String> {
         .map(|id| id.to_string())
 }
 
+/// CoreAudio reports a new rate ~200 ms before it has finished changing it:
+/// meanwhile it pauses and resumes every app's audio. A stream started in
+/// that window waits for the rest of it anyway, so this costs no time. Starting
+/// there once hung the audio server for 13 s, and over 480 changes it stalled
+/// for a second more often (11 of 240, against 4 of 240 when started after it).
+#[cfg(target_os = "macos")]
+const RECONFIGURE: Duration = Duration::from_millis(200);
+#[cfg(not(target_os = "macos"))]
+const RECONFIGURE: Duration = Duration::ZERO;
+
+/// Softens the edges where sound stops or starts in the middle of a wave,
+/// which would be heard as a click. A track's own first sample is never touched.
+struct Edges {
+    /// Last frame sent out, to fall to silence from.
+    last: [f32; 2],
+    /// The last thing sent out was silence.
+    silent: bool,
+    /// Frames left of the rise after a pause, and a ramp's full length (5 ms).
+    rising: u32,
+    ramp: u32,
+}
+
+impl Edges {
+    fn new(rate: u32) -> Self {
+        Self {
+            last: [0.0; 2],
+            silent: true,
+            rising: 0,
+            ramp: (rate / 200).max(1),
+        }
+    }
+
+    /// Fill `silence` with a short fall from the last frame played.
+    fn fall(&mut self, silence: &mut [f32], channels: usize) {
+        self.silent = true;
+        self.rising = 0;
+        let last = std::mem::take(&mut self.last);
+        if last == [0.0; 2] {
+            return;
+        }
+        for (i, out) in silence
+            .chunks_mut(channels)
+            .take(self.ramp as usize)
+            .enumerate()
+        {
+            let gain = 1.0 - (i + 1) as f32 / self.ramp as f32;
+            for (out, last) in out.iter_mut().zip(last) {
+                *out = last * gain;
+            }
+        }
+    }
+
+    /// Sound follows: rise to it if it was silent and the track is under way.
+    fn begin(&mut self, mid_track: bool) {
+        if std::mem::take(&mut self.silent) && mid_track {
+            self.rising = self.ramp;
+        }
+    }
+
+    fn rise(&mut self) -> f32 {
+        if self.rising == 0 {
+            return 1.0;
+        }
+        self.rising -= 1;
+        1.0 - self.rising as f32 / self.ramp as f32
+    }
+}
+
 /// `force` re-clocks regardless of the rate-matching rules; it is used to put
 /// a device back to the rate it had before TIDE changed it.
 fn build_stream(
@@ -1274,6 +1388,7 @@ fn build_stream(
     let default_config = device
         .default_output_config()
         .map_err(|e| AudioError::Device(e.to_string()))?;
+    let previous_rate = default_config.sample_rate();
     let described = describe_output(
         &device,
         default_config.sample_rate(),
@@ -1311,95 +1426,120 @@ fn build_stream(
     let channels = config.channels() as usize;
     let cb_shared = Arc::clone(shared);
     let err_shared = Arc::clone(shared);
+    let mut edges = Edges::new(rate);
     let mut eq_seen = shared.eq_version.load(Ordering::Relaxed);
     let mut eq = EqChain::default();
     eq.configure(&shared.eq.lock().unwrap(), rate);
+
+    #[cfg(test)]
+    let trace_shared = Arc::clone(shared);
+    let mut render = move |data: &mut [f32]| {
+        data.fill(0.0);
+        let eq_version = cb_shared.eq_version.load(Ordering::Relaxed);
+        if eq_version != eq_seen {
+            // Never wait in the audio callback: a busy lock is retried next time.
+            if let Ok(profiles) = cb_shared.eq.try_lock() {
+                eq.configure(&profiles, rate);
+                eq_seen = eq_version;
+            }
+        }
+        if !cb_shared.audible() {
+            edges.fall(data, channels);
+            cb_shared
+                .silent_frames
+                .fetch_add((data.len() / channels) as u32, Ordering::Relaxed);
+            return;
+        }
+        let equalise = eq.is_active();
+        let vol = cb_shared.volume.load(Ordering::Relaxed) as f32 / 1000.0;
+        let gain = vol * vol;
+        let started = Instant::now();
+        let mut buf = cb_shared.buffer.lock();
+        if !cb_shared.audible() {
+            edges.fall(data, channels);
+            return;
+        }
+        let lock_wait_us = started.elapsed().as_micros() as u32;
+        let wanted = (data.len() / channels) as u64;
+        let mut frames = 0u64;
+        if buf.samples.len() >= 2 {
+            edges.begin(cb_shared.frames_played.load(Ordering::Relaxed) > 0);
+        }
+        for out in data.chunks_mut(channels) {
+            if buf.samples.len() < 2 {
+                break;
+            }
+            let mut frame = [
+                buf.samples.pop_front().unwrap_or(0.0),
+                buf.samples.pop_front().unwrap_or(0.0),
+            ];
+            if equalise {
+                frame = eq.process(frame);
+            }
+            let gain = gain * edges.rise();
+            let [l, r] = [frame[0] * gain, frame[1] * gain];
+            if channels == 1 {
+                out[0] = (l + r) * 0.5;
+                edges.last = [out[0]; 2];
+            } else {
+                out[0] = l;
+                out[1] = r;
+                edges.last = [l, r];
+            }
+            frames += 1;
+        }
+        buf.consumed += frames * 2;
+        if buf.consumed >= buf.switch_at {
+            // The next track's first sample has just been played.
+            let into_next = (buf.consumed - buf.switch_at) / 2;
+            buf.switch_at = NONE;
+            if let Some(next) = buf.upcoming.take() {
+                buf.current = Some(next);
+                cb_shared.frames_played.store(into_next, Ordering::Relaxed);
+                cb_shared.serial.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            cb_shared.frames_played.fetch_add(frames, Ordering::Relaxed);
+        }
+        let ended = buf.consumed >= buf.end_at;
+        if frames < wanted {
+            // Ran dry, or a seek emptied the queue.
+            edges.fall(&mut data[frames as usize * channels..], channels);
+        }
+        // Before the first sample after a start or seek, an empty queue is expected.
+        let dry = frames < wanted && !ended && buf.consumed > 0;
+        if ended {
+            buf.end_at = NONE;
+            cb_shared.finished.store(true, Ordering::Relaxed);
+            cb_shared.playing.store(false, Ordering::Relaxed);
+        }
+        drop(buf);
+        let glitches = &cb_shared.glitches;
+        if dry {
+            glitches.dry.fetch_add(1, Ordering::Relaxed);
+        }
+        glitches
+            .lock_wait_max_us
+            .fetch_max(lock_wait_us, Ordering::Relaxed);
+        glitches
+            .callback_max_us
+            .fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
+        glitches
+            .callback_frames
+            .store(wanted as u32, Ordering::Relaxed);
+    };
 
     let stream = device
         .build_output_stream(
             config.into(),
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                data.fill(0.0);
-                let eq_version = cb_shared.eq_version.load(Ordering::Relaxed);
-                if eq_version != eq_seen {
-                    // Never wait in the audio callback: a busy lock is retried next time.
-                    if let Ok(profiles) = cb_shared.eq.try_lock() {
-                        eq.configure(&profiles, rate);
-                        eq_seen = eq_version;
-                    }
-                }
-                if !cb_shared.playing.load(Ordering::Acquire) {
-                    cb_shared
-                        .silent_frames
-                        .fetch_add((data.len() / channels) as u32, Ordering::Relaxed);
-                    return;
-                }
-                let equalise = eq.is_active();
-                let vol = cb_shared.volume.load(Ordering::Relaxed) as f32 / 1000.0;
-                let gain = vol * vol;
-                let started = Instant::now();
-                let mut buf = cb_shared.buffer.lock();
-                if !cb_shared.playing.load(Ordering::Acquire) {
-                    return;
-                }
-                let lock_wait_us = started.elapsed().as_micros() as u32;
-                let wanted = (data.len() / channels) as u64;
-                let mut frames = 0u64;
-                for out in data.chunks_mut(channels) {
-                    if buf.samples.len() < 2 {
-                        break;
-                    }
-                    let mut frame = [
-                        buf.samples.pop_front().unwrap_or(0.0),
-                        buf.samples.pop_front().unwrap_or(0.0),
-                    ];
-                    if equalise {
-                        frame = eq.process(frame);
-                    }
-                    let [l, r] = [frame[0] * gain, frame[1] * gain];
-                    if channels == 1 {
-                        out[0] = (l + r) * 0.5;
-                    } else {
-                        out[0] = l;
-                        out[1] = r;
-                    }
-                    frames += 1;
-                }
-                buf.consumed += frames * 2;
-                if buf.consumed >= buf.switch_at {
-                    // The next track's first sample has just been played.
-                    let into_next = (buf.consumed - buf.switch_at) / 2;
-                    buf.switch_at = NONE;
-                    if let Some(next) = buf.upcoming.take() {
-                        buf.current = Some(next);
-                        cb_shared.frames_played.store(into_next, Ordering::Relaxed);
-                        cb_shared.serial.fetch_add(1, Ordering::Relaxed);
-                    }
-                } else {
-                    cb_shared.frames_played.fetch_add(frames, Ordering::Relaxed);
-                }
-                let ended = buf.consumed >= buf.end_at;
-                // Before the first sample after a start or seek, an empty queue is expected.
-                let dry = frames < wanted && !ended && buf.consumed > 0;
-                if ended {
-                    buf.end_at = NONE;
-                    cb_shared.finished.store(true, Ordering::Relaxed);
-                    cb_shared.playing.store(false, Ordering::Relaxed);
-                }
-                drop(buf);
-                let glitches = &cb_shared.glitches;
-                if dry {
-                    glitches.dry.fetch_add(1, Ordering::Relaxed);
-                }
-                glitches
-                    .lock_wait_max_us
-                    .fetch_max(lock_wait_us, Ordering::Relaxed);
-                glitches
-                    .callback_max_us
-                    .fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
-                glitches
-                    .callback_frames
-                    .store(wanted as u32, Ordering::Relaxed);
+                render(data);
+                #[cfg(test)]
+                trace_shared
+                    .trace
+                    .lock()
+                    .unwrap()
+                    .record(rate, channels, data);
             },
             move |err| {
                 if err.kind() == cpal::ErrorKind::Xrun {
@@ -1419,6 +1559,9 @@ fn build_stream(
             None,
         )
         .map_err(|e| AudioError::Stream(e.to_string()))?;
+    if rate != previous_rate {
+        std::thread::sleep(RECONFIGURE);
+    }
     stream
         .play()
         .map_err(|e| AudioError::Stream(e.to_string()))?;
@@ -1462,6 +1605,7 @@ fn settle_depth(shared: &Shared, want: u32, force: bool) {
     let target = physical::pick(want, &now.depths)
         .filter(|bits| want != 0 && may_match && *bits != now.bits);
     if let Some(bits) = target {
+        shared.unsettle();
         if physical::set(rate, bits) {
             tracing::info!(from = now.bits, to = bits, rate, "Output bit depth changed");
             now.bits = bits;
@@ -1673,10 +1817,20 @@ impl AudioPlayer {
     /// (0: the depth it has) when the device allows it. Returns true if the
     /// device rate changed.
     fn rebuild_stream(&self, want_rate: Option<u32>, want_bits: u32, force: bool) -> bool {
+        let started = Instant::now();
         let before = self.shared.device_rate.load(Ordering::Relaxed);
         let mut stream = self.stream.lock().unwrap();
+        if stream.is_some() {
+            // Let the block that falls to silence go out, or the cut clicks.
+            let silent = || self.shared.silent_frames.load(Ordering::Relaxed);
+            let before = silent();
+            while silent() == before && started.elapsed() < Duration::from_millis(30) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         // The old stream must be gone before CoreAudio lets us reconfigure the device.
         *stream = None;
+        self.shared.unsettle();
         let rebuilt = build_stream(&self.shared, want_rate, force).or_else(|e| {
             tracing::warn!(
                 "Could not open the output at {want_rate:?} Hz ({e}); using its default rate"
@@ -1685,7 +1839,7 @@ impl AudioPlayer {
         });
         match rebuilt {
             Ok((new_stream, output)) => {
-                tracing::info!(device = %output.name, kind = ?output.kind, requested = ?want_rate, actual = output.sample_rate, "Output stream opened");
+                tracing::info!(device = %output.name, kind = ?output.kind, requested = ?want_rate, actual = output.sample_rate, ms = started.elapsed().as_millis(), "Output stream opened");
                 self.shared
                     .device_rate
                     .store(output.sample_rate, Ordering::Relaxed);
@@ -1765,12 +1919,16 @@ impl AudioPlayer {
             // Released: the device is set up again on resume anyway.
             return;
         }
-        if let Some(format) = self.format_info() {
+        if let Some(format) = self.format_info()
+            && self.shared.preferred_depth(format.bits_per_sample) != self.output_info().bit_depth
+        {
+            self.shared.holding.store(true, Ordering::Release);
             settle_depth(
                 &self.shared,
                 self.wanted_depth(format.bits_per_sample),
                 false,
             );
+            self.end_hold();
         }
     }
 
@@ -1796,6 +1954,7 @@ impl AudioPlayer {
         &self,
         source: FormatInfo,
         history: Option<FormatInfo>,
+        is_current: &dyn Fn() -> bool,
     ) -> Result<(), AudioError> {
         self.shared.released.store(false, Ordering::Relaxed);
         let before = self.output_info();
@@ -1827,26 +1986,27 @@ impl AudioPlayer {
         if self.stream.lock().unwrap().is_none() {
             return Err(AudioError::Device("No audio output available".into()));
         }
-        let actual = self.output_info();
-        let changed = reopened
-            || drifted
-            || before.sample_rate != actual.sample_rate
-            || before.bit_depth != actual.bit_depth;
-        if changed && let Err(error) = self.wait_for_output(&actual) {
-            // A retry must establish a working stream before it can use history.
-            *self.stream.lock().unwrap() = None;
-            return Err(error);
+        if drifted {
+            self.shared.unsettle();
         }
-        Ok(())
+        self.wait_for_output(is_current)
     }
 
     /// A nominal rate notification can precede the DAC locking on to the
-    /// new clock. Require 100 ms of silent callbacks at the settled format.
+    /// new clock. Require a stretch of silent callbacks at the settled format.
     /// An underrun or inconsistent physical readback starts the count over.
-    fn wait_for_output(&self, output: &OutputInfo) -> Result<(), AudioError> {
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        self.shared.silent_frames.store(0, Ordering::Relaxed);
-        loop {
+    /// Returns at once when the output has been running at this format. A
+    /// request that is no longer current stops waiting; the next one carries on.
+    fn wait_for_output(&self, is_current: &dyn Fn() -> bool) -> Result<(), AudioError> {
+        if self.shared.settled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if self.stream.lock().unwrap().is_none() {
+            return Err(AudioError::Device("No audio output available".into()));
+        }
+        let output = self.output_info();
+        let started = Instant::now();
+        while is_current() {
             let live = if output.bit_depth != 0
                 && self.rate_matching()
                 && output.kind.allows_rate_matching()
@@ -1855,14 +2015,35 @@ impl AudioPlayer {
             } else {
                 Some((output.sample_rate, output.bit_depth))
             };
-            if self.shared.output_ready(output, live) {
+            if self.shared.output_ready(&output, live) {
+                self.shared.settled.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    rate = output.sample_rate,
+                    bits = output.bit_depth,
+                    ms = started.elapsed().as_millis(),
+                    "Output settled"
+                );
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            if started.elapsed() >= Duration::from_millis(1500) {
+                // A retry must establish a working stream before it can use history.
+                *self.stream.lock().unwrap() = None;
                 return Err(AudioError::Device("Audio output did not settle".into()));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
+    }
+
+    /// Let a held output be heard again once it has settled. If it never
+    /// does, playback pauses, and playing again opens the output afresh.
+    fn end_hold(&self) {
+        if let Err(error) = self.wait_for_output(&|| true) {
+            tracing::error!("Paused: {error}");
+            self.pause();
+            self.shared.released.store(true, Ordering::Relaxed);
+        }
+        self.shared.holding.store(false, Ordering::Release);
     }
 
     /// The device audio is going to, and the rate it runs at.
@@ -1907,8 +2088,10 @@ impl AudioPlayer {
         self.shared.restore_sample_rate.load(Ordering::Relaxed)
     }
 
-    /// Re-open the output for the current track's rate and resume at the same position.
+    /// Re-open the output for the current track's rate and resume at the same
+    /// position, silent until the output has settled.
     fn rematch_current(&self) {
+        self.shared.holding.store(true, Ordering::Release);
         let position = self.elapsed();
         let format = self.format_info();
         let want = format.map(|f| self.shared.preferred_output_rate(f.sample_rate));
@@ -1918,6 +2101,7 @@ impl AudioPlayer {
             // Buffered samples were produced for the old rate.
             self.seek(position);
         }
+        self.end_hold();
     }
 
     /// Rate and bit depth the current device had before TIDE changed them,
@@ -1970,7 +2154,11 @@ impl AudioPlayer {
     /// Follow the system's default output (headphones plugged in, Bluetooth
     /// connected, ...). Returns true when playback moved to another device.
     pub fn sync_output(&self) -> bool {
-        let _transition = self.transition.lock().unwrap();
+        // Asked for from the UI thread, again and again: never wait for a
+        // switch already under way.
+        let Ok(_transition) = self.transition.try_lock() else {
+            return false;
+        };
         let Some(default_id) = default_output_id() else {
             return false;
         };
@@ -2045,7 +2233,7 @@ impl AudioPlayer {
         let mut format = opened.format();
         format.bitrate_kbps = average_bitrate_kbps(&opened.item).unwrap_or(0);
         preparing(format);
-        if let Err(error) = self.match_device(format, history) {
+        if let Err(error) = self.match_device(format, history, &is_current) {
             // A retry should load the selected track, never resume the old one.
             self.stop();
             return Err(error);
@@ -2186,10 +2374,14 @@ impl AudioPlayer {
             && !self.shared.finished.load(Ordering::Relaxed)
         {
             if self.shared.released.load(Ordering::Relaxed) {
-                // The device was handed back while paused: take it again at the track's rate.
+                // The device was handed back while paused: take it again at the
+                // track's rate. Playing from here on, so a pause meanwhile holds.
+                self.shared.holding.store(true, Ordering::Release);
+                self.shared.playing.store(true, Ordering::Release);
                 self.rematch_current();
+            } else {
+                self.shared.playing.store(true, Ordering::Release);
             }
-            self.shared.playing.store(true, Ordering::Relaxed);
         }
     }
 
@@ -2624,6 +2816,47 @@ mod tests {
         }
         player.shared.depth.store(24, Ordering::Relaxed);
         assert!(!player.shared.matches_output(format));
+    }
+
+    #[test]
+    fn sound_falls_and_rises_without_a_step_but_a_track_start_is_untouched() {
+        let mut edges = Edges::new(48_000);
+        // From the top of the track: exactly as decoded.
+        edges.begin(false);
+        assert_eq!(edges.rise(), 1.0);
+        // Paused at a peak: falls evenly, then stays silent.
+        edges.last = [0.8, -0.8];
+        let mut block = [0.0f32; 1024];
+        edges.fall(&mut block, 2);
+        let left: Vec<f32> = block.chunks(2).map(|f| f[0]).collect();
+        assert!((0.8 - left[0]).abs() < 0.004);
+        assert!(left.windows(2).all(|w| (w[0] - w[1]).abs() < 0.004));
+        assert!(block[480..].iter().all(|s| *s == 0.0));
+        assert_eq!(block[1], -block[0]);
+        // Silence that goes on is plain silence.
+        let mut block = [0.0f32; 64];
+        edges.fall(&mut block, 2);
+        assert_eq!(block, [0.0; 64]);
+        // Resumed: rises to full level and stays there.
+        edges.begin(true);
+        let gains: Vec<f32> = (0..300).map(|_| edges.rise()).collect();
+        assert!(gains[0] < 0.005 && gains.is_sorted());
+        assert!(gains[239..].iter().all(|g| *g == 1.0));
+    }
+
+    #[test]
+    fn a_track_cannot_be_heard_while_the_output_is_held() {
+        let shared = Shared::new();
+        shared.playing.store(true, Ordering::Relaxed);
+        assert!(shared.audible());
+        shared.holding.store(true, Ordering::Relaxed);
+        assert!(!shared.audible());
+        // A new format needs its silence again, however long the last one ran.
+        shared.settled.store(true, Ordering::Relaxed);
+        shared.silent_frames.store(96_000, Ordering::Relaxed);
+        shared.unsettle();
+        assert!(!shared.settled.load(Ordering::Relaxed));
+        assert_eq!(shared.silent_frames.load(Ordering::Relaxed), 0);
     }
 
     #[test]
