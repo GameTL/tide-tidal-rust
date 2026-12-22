@@ -2331,13 +2331,44 @@ component FormatNotice inherits Rectangle {
     property <float> tick: 1 - (1 - t) * (1 - t) * (1 - t);
     opacity: App.format-visible ? 1 : 0;
     animate opacity { duration: 135ms; easing: ease-out; }
-    width: values.preferred-width;
+    in property <length> limit: 10000px;
+    width: App.format-is-output ? min(root.limit, output.preferred-width) : values.preferred-width;
     height: 37px;
     background: Theme.surface-hover;
     border-radius: 10px;
     border-width: 1px;
     border-color: #ffffff20;
+    output := HorizontalLayout {
+        visible: App.format-is-output;
+        width: parent.width;
+        y: (parent.height - self.height) / 2;
+        height: 19px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Icon {
+            source: @image-url("icons/volume.svg");
+            size: 15px;
+            tint: Theme.text-secondary;
+        }
+        Text {
+            text: App.output-name;
+            color: Theme.text;
+            font-size: 13px;
+            font-weight: Theme.demibold;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: App.output-details;
+            color: Theme.text-secondary;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
     values := HorizontalLayout {
+        visible: !App.format-is-output;
         y: (parent.height - self.height) / 2;
         height: 19px;
         padding-left: 12px;
@@ -2797,6 +2828,7 @@ export component PlayerBar inherits Rectangle {
 
     property <length> volume-center: vol.absolute-position.x - root.absolute-position.x + vol.width / 2;
     FormatNotice {
+        limit: root.width - 16px - (root.overlay && !root.compact ? 128px : 0px);
         // Leave the phone's title and artist, or the wide Minimize button, clear.
         x: clamp(root.volume-center - self.width / 2, 8px, root.width - self.width
             - (root.overlay && !root.compact ? 136px : 8px));

@@ -2,9 +2,9 @@
 cask "tide" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "1.2.10"
-  sha256 arm64_linux:  "45ac504a3a71a6f48fef5703cbe5878b4acfbb0cd81ad0ff3c7f80faf7e97023",
-         x86_64_linux: "ed2604cf8b4d9c3c0ec41a0c4ccaa873c005fe30e9f886a36ccfbca1afc2b52b"
+  version "1.2.11"
+  sha256 arm64_linux:  "6b4af05bd36108e0458e17755615ebd7211115830220ebe839966b1e6ead56d8",
+         x86_64_linux: "04a4981eb5564428adb772c623f13bdaff7c337f0efb5e7c6eb911d966ac01eb"
 
   url "https://github.com/GameTL/tide-tidal-rust/releases/download/v#{version}/TIDE-#{version}-linux-#{arch}.tar.gz"
   name "TIDE"

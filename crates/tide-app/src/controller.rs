@@ -19,7 +19,7 @@ use tide_api::{
     Section,
     TidalService, TrackItem,
 };
-use tide_audio::{AudioPlayer, FormatInfo, Loudness, Normalization, TrackQueueItem};
+use tide_audio::{AudioPlayer, FormatInfo, Loudness, Normalization, OutputInfo, TrackQueueItem};
 use tide_cache::{AudioCache, ImageCache, MetadataCache, PlaybackCursor, SavedPlayback};
 use tide_macos::{MacMediaControls, MediaControlEvent};
 
@@ -8903,6 +8903,14 @@ impl Ui {
             return;
         }
         app.set_previous_format(previous);
+        self.show_format_notice(false);
+    }
+
+    /// Show the notice above the volume button for a moment: the audio output
+    /// playback moved to, or the new source format.
+    fn show_format_notice(&self, is_output: bool) {
+        let app = self.app();
+        app.set_format_is_output(is_output);
         app.set_reduce_motion(crate::platform::reduce_motion());
         let revision = app.get_format_revision().wrapping_add(1);
         app.set_format_revision(revision);
@@ -8945,10 +8953,16 @@ impl Ui {
         self.dsp_sync_device();
         self.dsp_present_upsample();
         let output = player.output_info();
+        let previous = app.get_output_name();
+        // Until the first readout there is no output to have moved from.
+        let moved = previous != OutputInfo::default().name && previous != output.name;
         app.set_output_name(output.name.as_str().into());
         app.set_output_details(
             format!("{} · {}", output.kind.label(), crate::signal::output_format(&output)).into(),
         );
+        if moved {
+            self.show_format_notice(true);
+        }
         let Some(format) = player.format_info().filter(|_| app.get_has_track()) else {
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.shown_bitrate = 0;

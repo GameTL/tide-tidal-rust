@@ -1552,6 +1552,10 @@ fn build_stream(
                         glitches.overloads_silent.fetch_add(1, Ordering::Relaxed);
                         err_shared.silent_frames.store(0, Ordering::Relaxed);
                     }
+                } else if err.kind() == cpal::ErrorKind::DeviceChanged {
+                    // Not a failure: the stream already plays on the new
+                    // default device, and `sync_output` follows it.
+                    tracing::info!("Audio stream moved: {err}");
                 } else {
                     tracing::error!("An error occurred on audio stream: {}", err);
                 }

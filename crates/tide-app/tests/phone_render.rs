@@ -492,3 +492,35 @@ fn pages_render_at_every_width() {
 
     assert!(cut.is_empty(), "{}", cut.join("\n"));
 }
+
+/// Playback moved to another audio output: a notice over the volume button
+/// names it, and a long name is cut short instead of leaving the window.
+#[test]
+fn output_notice_names_the_new_device() {
+    slint::platform::set_platform(Box::new(Offscreen(std::time::Instant::now()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    let app = ui.global::<App>();
+    ui.show().unwrap();
+    ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: SCALE });
+    resize(&ui, 1440., 900.);
+    fill(&app);
+    app.set_output_details("USB · 24-bit 96 kHz".into());
+    // On a phone the player bar is only in Now Playing.
+    for (w, h, page) in [(330., 760., "queue"), (720., 800., "home"), (1440., 900., "home")] {
+        resize(&ui, w, h);
+        show(&app, page);
+        let before = shoot(&ui, &format!("{w}-output-before"));
+        app.set_format_is_output(true);
+        app.set_format_visible(true);
+        for (name, output) in [
+            ("short", "Qudelix-5K USB DAC 96KHz"),
+            ("long", "A USB audio interface with quite a long product name, output 3 and 4"),
+        ] {
+            app.set_output_name(output.into());
+            let shot = shoot(&ui, &format!("{w}-output-{name}"));
+            assert!(shot.as_bytes() != before.as_bytes(), "no output notice at {w}");
+        }
+        app.set_format_visible(false);
+        app.set_format_is_output(false);
+    }
+}
