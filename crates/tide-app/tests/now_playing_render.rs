@@ -162,6 +162,22 @@ fn now_playing_arrangements_render() {
     resize(&ui, 1440., 900.);
 
     app.set_logged_in(true);
+
+    // Back and Forward are arrows, and show their keys only while ⌘ is held.
+    app.set_can_go_back(true);
+    let nav = |name: &str, held: bool| {
+        app.set_command_held(held);
+        let shot = shoot(&ui, name);
+        let left = app.get_pane_x() as i32;
+        (left..left + 110)
+            .flat_map(|x| (40..100).map(move |y| (x as f32, y as f32)))
+            .map(|(x, y)| at(&shot, x, y))
+            .collect::<Vec<_>>()
+    };
+    let arrows = nav("nav-arrows", false);
+    assert!(arrows != nav("nav-keys", true), "no keys while the command key is held");
+    assert!(arrows == nav("nav-released", false), "the arrows did not come back");
+
     app.set_has_track(true);
     app.set_current_id("1".into());
     app.set_np_title("Paper Boats (Night Version)".into());

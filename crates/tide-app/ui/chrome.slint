@@ -1594,13 +1594,14 @@ export component TopBar inherits Rectangle {
         height: 39px;
         border-radius: 19.5px;
         background: root.glass ? @conic-gradient(#474c5301 0deg, #ffffff18 360deg) : Theme.pill;
-        // Brackets mirror the Back and Forward shortcut keys.
+        // Chevron size, weight, spacing and colours measured from the official client.
+        // Holding ⌘ shows the keys that go back and forward instead, as in the sidebar.
         HorizontalLayout {
             alignment: center;
             IconButton {
                 width: 38px;
                 height: 39px;
-                icon: @image-url("icons/nav-back.svg");
+                icon: App.command-held ? @image-url("icons/nav-back-key.svg") : @image-url("icons/nav-back.svg");
                 size: 24px;
                 enabled: App.can-go-back;
                 tint: #f0f0f0;
@@ -1613,7 +1614,7 @@ export component TopBar inherits Rectangle {
             IconButton {
                 width: 38px;
                 height: 39px;
-                icon: @image-url("icons/nav-forward.svg");
+                icon: App.command-held ? @image-url("icons/nav-forward-key.svg") : @image-url("icons/nav-forward.svg");
                 size: 24px;
                 enabled: App.can-go-forward;
                 tint: #f0f0f0;
