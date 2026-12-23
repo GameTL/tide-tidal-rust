@@ -55,6 +55,9 @@ jobs:
       - name: display-refresh
         run: sh scripts/lint-display-refresh.sh
 
+      - name: ui-actions
+        run: sh scripts/lint-ui-actions.sh
+
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
