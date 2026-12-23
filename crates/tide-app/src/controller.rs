@@ -1038,6 +1038,26 @@ mod tests {
         assert!(Page::Explore.same_as(&Page::Explore));
         assert!(!Page::Explore.same_as(&Page::Feed));
         assert!(
+            Page::Section {
+                title: "Albums you'll enjoy".into(),
+                cards: vec![card("album", "1")],
+            }
+            .same_as(&Page::Section {
+                title: "Albums you'll enjoy".into(),
+                cards: vec![card("album", "1")],
+            })
+        );
+        assert!(
+            !Page::Section {
+                title: "Albums you'll enjoy".into(),
+                cards: vec![card("album", "1")],
+            }
+            .same_as(&Page::Section {
+                title: "Your forgotten favorites".into(),
+                cards: vec![card("album", "1")],
+            })
+        );
+        assert!(
             Page::Catalog {
                 path: "pages/x".into(),
                 title: "X".into()
@@ -1629,6 +1649,7 @@ enum Page {
     Feed,
     Later,
     Catalog { path: String, title: String },
+    Section { title: String, cards: Vec<Card> },
     /// Phone layout's Collection tab: My Collection's pages and the playlists,
     /// what the sidebar holds on a wider window.
     Collection,
@@ -1654,6 +1675,16 @@ impl Page {
             (Page::Folder { id: a, .. }, Page::Folder { id: b, .. }) => a == b,
             (Page::Search(a), Page::Search(b)) => a == b,
             (Page::Catalog { path: a, .. }, Page::Catalog { path: b, .. }) => a == b,
+            (
+                Page::Section {
+                    title: a,
+                    cards: ca,
+                },
+                Page::Section {
+                    title: b,
+                    cards: cb,
+                },
+            ) => a == b && ca.len() == cb.len() && ca.first().map(|c| &c.id) == cb.first().map(|c| &c.id),
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
@@ -2469,6 +2500,10 @@ fn grid_options(kind: &str) -> (&'static [&'static str], &'static [&'static str]
             &["None", "Creator", "Title"],
         ),
         "artist-releases" => (&["Release date", "A-Z"], &[]),
+        "section" => (
+            &["Relevance", "A-Z", "Artist"],
+            &["None", "Artist", "Title"],
+        ),
         // Search results keep their relevance order unless sorted. Same lists as views.slint.
         "search-albums" => (
             &["Relevance", "A-Z", "Artist", "Release date"],
@@ -3708,6 +3743,20 @@ impl Ui {
             image_url: track.cover_url,
             ..Default::default()
         }));
+        bind!(on_open_section, |ui, index| {
+            let section = (index >= 0)
+                .then(|| ui.state.borrow().sections.get(index as usize).cloned())
+                .flatten();
+            if let Some(section) = section.filter(|s| !s.cards.is_empty()) {
+                ui.show(
+                    Page::Section {
+                        title: section.title,
+                        cards: section.cards,
+                    },
+                    true,
+                );
+            }
+        });
         bind!(on_show_artist_tracks, |ui| {
             let current = {
                 let st = ui.state.borrow();
@@ -5643,7 +5692,7 @@ impl Ui {
         self.app().set_tracks(ModelRc::from(model));
         self.reveal_playing_track();
         let count = if self.app().get_view() == "artist" {
-            4
+            5
         } else {
             30
         };
@@ -5690,7 +5739,7 @@ impl Ui {
         };
         let len = self.state.borrow().page_tracks.len();
         let (start, end) = if self.app().get_view() == "artist" {
-            (0, len.min(4))
+            (0, len.min(5))
         } else {
             (
                 first.saturating_sub(count),
@@ -6692,6 +6741,12 @@ impl Ui {
                 );
                 app.set_nav_key("".into());
                 app.set_grid_filter_hint(hint.into());
+            }
+            Page::Section { title, cards } => {
+                self.prepare_grid("", "section", &title);
+                app.set_grid_filter_hint("Filter".into());
+                app.set_loading(false);
+                self.set_grid(&cards);
             }
             Page::Search(query) => {
                 app.set_view("search".into());
@@ -8175,18 +8230,7 @@ impl Ui {
         });
     }
 
-    /// Card grid: cached copy first (zero network), then refresh.
-    fn show_grid<F, Fut>(
-        self: &Rc<Self>,
-        key: &str,
-        kind: &str,
-        title: &str,
-        page_gen: u64,
-        fetch: F,
-    ) where
-        F: FnOnce(ApiHandle) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<Vec<Card>, tide_api::ApiError>> + Send,
-    {
+    fn prepare_grid(self: &Rc<Self>, key: &str, kind: &str, title: &str) {
         let app = self.app();
         app.set_view("grid".into());
         app.set_nav_key(key.into());
@@ -8242,6 +8286,22 @@ impl Ui {
             pins,
             ..Default::default()
         };
+    }
+
+    /// Card grid: cached copy first (zero network), then refresh.
+    fn show_grid<F, Fut>(
+        self: &Rc<Self>,
+        key: &str,
+        kind: &str,
+        title: &str,
+        page_gen: u64,
+        fetch: F,
+    ) where
+        F: FnOnce(ApiHandle) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<Card>, tide_api::ApiError>> + Send,
+    {
+        self.prepare_grid(key, kind, title);
+        let app = self.app();
         let cache_key = format!("cards:{key}");
         let cached: Vec<Card> = self
             .ctx
