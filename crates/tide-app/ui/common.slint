@@ -889,6 +889,8 @@ export global App {
     callback open-help();
     // Ask for artwork of home section `index`, cards [from, upto).
     callback section-visible(int, int, int);
+    // Open the full grid for home/explore/catalog section `index`.
+    callback open-section(int);
 
     // Settings
     in-out property <int> settings-tab: 0;

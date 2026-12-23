@@ -700,6 +700,7 @@ component RowGrid inherits Rectangle {
     if !tiles: SectionHeader {
         y: 0;
         title: section.title;
+        view-all: false;
     }
     // Feed rows (Recently played) list their tracks after the cards.
     property <int> offset: section.layout == "tracks" ? 0 : section.cards.length;
@@ -852,6 +853,7 @@ export component ModulesView inherits Rectangle {
             }
             if section.layout == "cards": Carousel {
                 section: section;
+                show-all => { App.open-section(i); }
                 request-art(from, upto) => { App.section-visible(i, from, upto); }
             }
             if section.layout == "rows" || section.layout == "tracks": RowGrid {
@@ -1902,7 +1904,7 @@ export component TracksView inherits Rectangle {
             SectionHeader {
                 y: 0;
                 title: "Profiles & Albums";
-                view-all: true;
+                view-all: App.search-album-groups.length > 0;
                 show-all => {
                     App.search-tab = 1;
                     App.scroll-y = 0px;
@@ -2142,7 +2144,7 @@ export component TracksView inherits Rectangle {
             y: y-top-tracks;
             width: w;
             title: "Top Tracks";
-            view-all: App.tracks.length > 4;
+            view-all: App.tracks.length > 5;
             show-all => { App.show-artist-tracks(); }
         }
 
@@ -2385,7 +2387,7 @@ export component TracksView inherits Rectangle {
             }
             if music-tab: VerticalLayout {
                 spacing: 0px;
-                SectionHeader {
+                if App.artist-albums.length > 0: SectionHeader {
                     title: "Albums";
                     view-all: false;
                 }
