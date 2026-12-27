@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+tide-vault = { path = "../tide-vault" }
 symphonia.workspace = true
 cpal.workspace = true
 tokio.workspace = true

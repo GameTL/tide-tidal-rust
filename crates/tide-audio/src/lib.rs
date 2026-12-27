@@ -8,7 +8,6 @@
 //! blends them with the opening of the next before they enter the queue.
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -44,7 +43,7 @@ use upsample::Upsampler;
 /// requiring a fixed end-of-file length up front (`IsoMp4Reader::try_new` returns
 /// `SeekErrorKind::Unseekable` when `is_seekable() && byte_len().is_none()`).
 struct GrowingFile {
-    file: File,
+    file: tide_vault::Reader,
 }
 
 impl Read for GrowingFile {
@@ -69,6 +68,33 @@ impl MediaSource for GrowingFile {
 
     fn byte_len(&self) -> Option<u64> {
         None
+    }
+}
+
+/// A finished cache file, decrypted as it is read.
+struct WholeFile {
+    file: tide_vault::Reader,
+}
+
+impl Read for WholeFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for WholeFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl MediaSource for WholeFile {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.file.byte_len()
     }
 }
 
@@ -371,7 +397,7 @@ fn mp4_child<'a>(mut data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
 /// timescale units. A playable `.tmp` built from a mid-track DASH block starts
 /// there, while Symphonia numbers its packets from 0 regardless.
 fn first_fragment_decode_time(path: &Path) -> Option<u64> {
-    let mut file = File::open(path).ok()?;
+    let mut file = tide_vault::Reader::open(path).ok()?;
     let mut pos = 0u64;
     for _ in 0..64 {
         file.seek(SeekFrom::Start(pos)).ok()?;
@@ -469,12 +495,12 @@ struct AudioSource {
 impl AudioSource {
     fn open(item: TrackQueueItem) -> Result<Self, AudioError> {
         let growing = item.file_path.extension().and_then(|s| s.to_str()) == Some("tmp");
-        let file = File::open(&item.file_path)?;
+        let file = tide_vault::Reader::open(&item.file_path)?;
         let identity = file_identity(&item.file_path);
         let mss = if growing {
             MediaSourceStream::new(Box::new(GrowingFile { file }), Default::default())
         } else {
-            MediaSourceStream::new(Box::new(file), Default::default())
+            MediaSourceStream::new(Box::new(WholeFile { file }), Default::default())
         };
         let probed = symphonia::default::get_probe()
             .format(
@@ -3046,7 +3072,7 @@ mod tests {
         let path = std::env::temp_dir().join("tidal_audio_grow_src.tmp");
         write_wav(&path, 44_100, 1.0);
         let mut src = GrowingFile {
-            file: File::open(&path).unwrap(),
+            file: tide_vault::Reader::open(&path).unwrap(),
         };
         assert!(!MediaSource::is_seekable(&src));
         assert!(MediaSource::byte_len(&src).is_none());

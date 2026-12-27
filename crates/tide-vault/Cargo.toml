@@ -1,0 +1,10 @@
+[package]
+name = "tide-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+chacha20 = { version = "0.10", default-features = false, features = ["cipher"] }
+getrandom = "0.3"

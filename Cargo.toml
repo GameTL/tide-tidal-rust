@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/tide-api",
+    "crates/tide-vault",
     "crates/tide-cache",
     "crates/tide-audio",
     "crates/tide-macos",
