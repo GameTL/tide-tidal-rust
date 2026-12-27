@@ -366,6 +366,22 @@ impl MetadataCache {
                 misses INTEGER NOT NULL DEFAULT 0
             );
 
+            -- Tracks the listener asked to keep.
+            CREATE TABLE IF NOT EXISTS downloads (
+                track_id TEXT PRIMARY KEY REFERENCES tracks(id),
+                added_at INTEGER NOT NULL
+            );
+
+            -- Empty source means an individual save. Older saves have no recorded source.
+            CREATE TABLE IF NOT EXISTS download_sources (
+                track_id TEXT NOT NULL REFERENCES downloads(track_id),
+                source TEXT NOT NULL,
+                PRIMARY KEY (track_id, source)
+            );
+            INSERT INTO download_sources (track_id, source)
+                SELECT track_id, '' FROM downloads d WHERE NOT EXISTS
+                (SELECT 1 FROM download_sources s WHERE s.track_id = d.track_id);
+
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -441,6 +457,102 @@ impl MetadataCache {
             [],
         )?;
         Ok(())
+    }
+
+    /// Mark tracks (and the album or playlist they came from) as downloads.
+    pub fn add_downloads(
+        &self,
+        tracks: &[TrackItem],
+        card: Option<&str>,
+    ) -> Result<(), CacheError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for track in tracks {
+            Self::upsert_track_conn(&tx, track, now)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO downloads (track_id, added_at) VALUES (?1, ?2)",
+                params![track.id, now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO download_sources (track_id, source) VALUES (?1, ?2)",
+                params![track.id, card.unwrap_or_default()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return only tracks that no other download still needs.
+    pub fn remove_downloads(
+        &self,
+        tracks: &[String],
+        card: Option<&str>,
+    ) -> Result<Vec<String>, CacheError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(card) = card {
+            tx.execute("DELETE FROM download_sources WHERE source = ?1", [card])?;
+        } else {
+            for id in tracks {
+                tx.execute(
+                    "DELETE FROM download_sources WHERE track_id = ?1 AND source = ''",
+                    [id],
+                )?;
+            }
+        }
+        let removed = tx
+            .prepare(
+                "DELETE FROM downloads WHERE NOT EXISTS
+             (SELECT 1 FROM download_sources s WHERE s.track_id = downloads.track_id)
+             RETURNING track_id",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Downloaded tracks in the order they were asked for.
+    pub fn downloads(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn
+            .prepare("SELECT track_id FROM downloads ORDER BY added_at, rowid")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            });
+        rows.unwrap_or_default()
+    }
+
+    pub fn download_ids(&self) -> std::collections::HashSet<String> {
+        self.downloads().into_iter().collect()
+    }
+
+    pub fn has_download(&self, source: &str, track: Option<&str>) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_sources WHERE source = ?1
+             AND (?2 IS NULL OR track_id = ?2))",
+                params![source, track],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn download_sources(&self) -> Vec<(String, String)> {
+        let conn = self.conn.lock().unwrap();
+        conn.prepare("SELECT source, track_id FROM download_sources ORDER BY rowid")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn upsert_track(&self, track: &TrackItem) -> Result<(), CacheError> {
@@ -2091,6 +2203,33 @@ mod tests {
         tail[0] = true;
         tail[5] = true;
         assert!(playback_head_ready(&tail, 5));
+    }
+
+    #[test]
+    fn shared_tracks_survive_until_the_last_download_is_removed() {
+        let meta = MetadataCache::in_memory().unwrap();
+        let track = |id: &str| TrackItem {
+            id: id.into(),
+            ..Default::default()
+        };
+        meta.add_downloads(&[track("5"), track("6")], Some("playlist:A"))
+            .unwrap();
+        meta.add_downloads(&[track("5")], Some("album:A")).unwrap();
+        meta.add_downloads(&[track("6")], None).unwrap();
+        assert!(!meta.has_download("", Some("5")));
+        assert!(meta.has_download("", Some("6")));
+        assert!(
+            meta.remove_downloads(&[], Some("playlist:A"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!meta.has_download("playlist:A", None));
+        assert!(meta.has_download("album:A", None));
+        assert_eq!(meta.downloads(), ["5", "6"]);
+        assert_eq!(meta.remove_downloads(&[], Some("album:A")).unwrap(), ["5"]);
+        assert_eq!(meta.downloads(), ["6"]);
+        meta.remove_downloads(&["6".into()], None).unwrap();
+        assert!(meta.downloads().is_empty());
     }
 
     #[test]
