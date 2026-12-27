@@ -1457,6 +1457,25 @@ pub fn claim_instance() -> std::io::Result<Option<std::os::windows::io::OwnedHan
     Ok(None)
 }
 
+#[cfg(any(windows, test))]
+fn wheel_distance(notches: f32, lines: u32, page: f32) -> f32 {
+    // Keep fractional detents from high-resolution wheels and precision pads.
+    notches
+        * if lines == u32::MAX {
+            page
+        } else {
+            (lines as f32 * 40.0).min(page)
+        }
+}
+
+#[test]
+fn windows_wheel_tracks_system_settings() {
+    assert_eq!(wheel_distance(-1., 3, 800.), -120.);
+    assert_eq!(wheel_distance(0.125, 3, 800.), 15.);
+    assert_eq!(wheel_distance(1., 0, 800.), 0.);
+    assert_eq!(wheel_distance(1., u32::MAX, 800.), 800.);
+}
+
 /// Use the system's momentum for trackpads and other precise scrolling devices,
 /// and drive window moves started from the chrome.
 pub fn configure_input(window: &slint::Window, ctx: std::sync::Arc<crate::controller::Ctx>) {
@@ -1558,6 +1577,35 @@ pub fn configure_input(window: &slint::Window, ctx: std::sync::Arc<crate::contro
                 }
             }
             _ => {}
+        }
+        #[cfg(windows)]
+        if let WindowEvent::MouseWheel {
+            delta: slint::winit_030::winit::event::MouseScrollDelta::LineDelta(x, y),
+            ..
+        } = *event
+            && y != 0.0
+            && let Some(at) = pointer
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+            };
+            let mut lines = 3u32;
+            // Read at input time so changing Windows Settings takes effect immediately.
+            unsafe {
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0);
+            }
+            let scale = window.scale_factor();
+            let at = at.to_logical::<f32>(scale as f64);
+            let dy = wheel_distance(y, lines, window.size().height as f32 / scale);
+            // Direct dispatch skips Slint's extra wheel animation.
+            if dy != 0.0 || x != 0.0 {
+                window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(at.x, at.y),
+                    delta_x: x * 60.0,
+                    delta_y: dy,
+                });
+            }
+            return EventResult::PreventDefault;
         }
         let percent = ctx.settings.read().unwrap().zoom_percent;
         if crate::zoom::window_event(window, event, percent) == EventResult::PreventDefault {
