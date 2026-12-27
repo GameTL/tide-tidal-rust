@@ -88,7 +88,7 @@ pub fn resize_window(win: &MainWindow, edge: &str) {
 /// it off). Set in `configure_backend`.
 static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The Liquid Glass switch (Settings > Performance & storage): 0 not used
+/// The Liquid Glass switch (Settings > Performance): 0 not used
 /// yet, 1 off, 2 on.
 static GLASS_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 

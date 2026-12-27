@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- feature: Locations show their fill order, and remember what a drive holds while it is away
+- feature: Adding a location asks for the drive first and suggests `.cache/tidal-rust` on it
+- fix: A drive that is away is never refilled elsewhere in the background
+- feature: Storage locations: keep saved music on external drives or folders, drag to set the order, switch any off, each with its own size limit
+- feature: Download tracks, albums, playlists and mixes; downloads are never removed to make room
+- feature: Download mode in the account menu shows only what plays without the network
+- security: Saved audio is encrypted with a key kept on this computer; audio saved earlier is converted on first launch
 - feature: Now Playing Queue, Similar tracks (artist/track radio and suggestions), and Credits panels in a Liquid Glass pill bar
 - feature: Live 1:1 two-finger trackpad swipe between Lyrics and Queue
 - feature: Crossfade and volume normalisation, shown in the signal path

@@ -79,6 +79,8 @@ are macOS-only for now.
   History keeps up to 1,000 previous tracks across queue changes.
 - Local cache: library metadata, artwork and audio stay on disk, so played
   music starts without touching the network
+- Downloads and download mode, with saved audio on your own drives or SD cards,
+  encrypted with a key that stays on this computer
 - macOS media keys and Now Playing integration
 - Interface zoom from 50% to 200%: **⌘=**, **⌘−**, and **⌘0** for 100%
 - No telemetry, analytics or crash reports

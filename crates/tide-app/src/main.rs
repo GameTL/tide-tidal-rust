@@ -10,6 +10,8 @@ mod queue;
 mod search;
 mod signal;
 mod update;
+mod vault_key;
+mod volumes;
 #[cfg(target_os = "macos")]
 mod window_state;
 mod zoom;
@@ -102,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.boot(has_session);
     ui.start_token_refresh();
     ui.start_offline_keeper();
+    ui.start_downloads();
     ui.start_update_checks();
 
     let ticker = slint::Timer::default();
@@ -422,6 +425,8 @@ async fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 track.duration_secs % 60
             );
 
+            // Without the key the saved file could never be read again.
+            vault_key::install()?;
             let cache = AudioCache::new()?;
             let audio_file = if let Some(local_path) = cache.get_cached(&track.id, QUALITY_KEY) {
                 println!(

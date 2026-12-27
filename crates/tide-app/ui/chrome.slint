@@ -1563,6 +1563,35 @@ export component HeaderTools inherits Rectangle {
                 Rectangle {
                     height: 38px;
                     border-radius: 6px;
+                    background: dta.has-hover ? #2a2a2a : transparent;
+                    dta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            App.set-downloaded-only(!App.downloaded-only);
+                        }
+                    }
+
+                    Text {
+                        x: 10px;
+                        text: "Download mode";
+                        color: Theme.text;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+
+                    Toggle {
+                        x: parent.width - self.width - 10px;
+                        y: (parent.height - self.height) / 2;
+                        on: App.downloaded-only;
+                        toggled(v) => {
+                            App.set-downloaded-only(v);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 38px;
+                    border-radius: 6px;
                     background: lta.has-hover ? #2a2a2a : transparent;
                     lta := TouchArea {
                         mouse-cursor: pointer;

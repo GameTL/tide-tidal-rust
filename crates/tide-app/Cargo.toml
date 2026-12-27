@@ -10,6 +10,7 @@ name = "TIDE"
 path = "src/main.rs"
 
 [dependencies]
+tide-vault = { path = "../tide-vault" }
 slint = { version = "1.18.1", features = ["unstable-winit-030"] }
 fontique = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

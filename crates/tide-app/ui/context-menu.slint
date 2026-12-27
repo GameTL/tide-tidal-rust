@@ -142,6 +142,14 @@ export component ContextMenu inherits Rectangle {
     // The small-caps count line ("98 TRACKS") of an own playlist or a folder.
     property <bool> counted: kind == "folder" || (kind == "playlist" && card.by == "Me");
 
+    property <CtxItem> download-item: {
+        id: App.menu-downloaded ? "remove-download" : "download",
+        label: App.menu-downloaded ? "Remove download" : "Download",
+        icon: @image-url("icons/download.svg"),
+        available: true,
+        flyout: "",
+    };
+
     property <[CtxItem]> items: kind == "track" ? [
         { id: "play-next", label: "Play next", icon: @image-url("icons/queue.svg"), available: true, flyout: "" },
         { id: "add-to-playlist", label: "Add to playlist", icon: @image-url("icons/playlist.svg"), available: true, flyout: "playlists" },
@@ -149,6 +157,7 @@ export component ContextMenu inherits Rectangle {
         { id: "album", label: "Go to album", icon: @image-url("icons/disc.svg"), available: !track.album-id.is-empty, flyout: "" },
         { id: "artist", label: "Go to artist", icon: @image-url("icons/user.svg"), available: !track.artist-id.is-empty, flyout: "" },
         { id: "share", label: "Share", icon: @image-url("icons/share.svg"), available: true, flyout: "share" },
+        download-item,
     ] : kind == "album" ? [
         { id: "play", label: "Play now", icon: @image-url("icons/play.svg"), available: true, flyout: "" },
         { id: "play-next", label: "Play next", icon: @image-url("icons/queue.svg"), available: true, flyout: "" },
@@ -157,6 +166,7 @@ export component ContextMenu inherits Rectangle {
         { id: "artist", label: "Go to artist", icon: @image-url("icons/user.svg"), available: true, flyout: "" },
         pin-item,
         { id: "share", label: "Share", icon: @image-url("icons/share.svg"), available: true, flyout: "share" },
+        download-item,
     ] : kind == "playlist" && card.by == "Me" ? [
         { id: "play", label: "Play now", icon: @image-url("icons/play.svg"), available: true, flyout: "" },
         { id: "play-next", label: "Play next", icon: @image-url("icons/queue.svg"), available: true, flyout: "" },
@@ -169,6 +179,7 @@ export component ContextMenu inherits Rectangle {
         { id: "delete", label: "Delete playlist", icon: @image-url("icons/trash.svg"), available: true, flyout: "" },
         pin-item,
         { id: "share", label: "Share", icon: @image-url("icons/share.svg"), available: true, flyout: "share" },
+        download-item,
     ] : kind == "playlist" ? [
         { id: "play", label: "Play now", icon: @image-url("icons/play.svg"), available: true, flyout: "" },
         { id: "play-next", label: "Play next", icon: @image-url("icons/queue.svg"), available: true, flyout: "" },
@@ -179,12 +190,14 @@ export component ContextMenu inherits Rectangle {
         { id: "move-to-folder", label: "Move to folder", icon: @image-url("icons/folder.svg"), available: favorite, flyout: "folders" },
         pin-item,
         { id: "share", label: "Share", icon: @image-url("icons/share.svg"), available: true, flyout: "share" },
+        download-item,
     ] : kind == "mix" ? [
         { id: "play", label: "Play now", icon: @image-url("icons/play.svg"), available: true, flyout: "" },
         { id: "play-next", label: "Play next", icon: @image-url("icons/queue.svg"), available: true, flyout: "" },
         { id: "add-to-playlist", label: "Add to playlist", icon: @image-url("icons/playlist.svg"), available: true, flyout: "playlists" },
         pin-item,
         { id: "share", label: "Share", icon: @image-url("icons/share.svg"), available: true, flyout: "share" },
+        download-item,
     ] : kind == "video" ? [
         { id: "play", label: "Play now", icon: @image-url("icons/play.svg"), available: true, flyout: "" },
         { id: "favorite", label: collection-label, icon: collection-icon, available: true, flyout: "" },
