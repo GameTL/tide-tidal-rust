@@ -383,6 +383,10 @@ export global App {
     // Pointer position, in window coordinates.
     out property <length> drag-x;
     out property <length> drag-y;
+    in-out property <length> panel-wheel;
+    in-out property <length> grid-wheel;
+    // Let manual scrolling take priority over edge scrolling until the pointer moves.
+    in-out property <length> wheel-at-y: -1px;
     // The playlist under the pointer, "" for none, and who says so: "panel"
     // (PlaylistDrop's rows) or "grid" (playlist cards on a grid page). Each
     // clears only what it set, so moving from one to the other never ends up
@@ -410,6 +414,9 @@ export global App {
             drop-target = "";
             drop-title = "";
             drop-source = "";
+            panel-wheel = 0px;
+            grid-wheel = 0px;
+            wheel-at-y = -1px;
             drag-active = true;
         }
         if (drag-active) {
@@ -1689,6 +1696,22 @@ export component Slider inherits Rectangle {
         height: 12px;
         border-radius: 6px;
         background: white;
+    }
+}
+
+// The pressed area keeps receiving wheel and trackpad events throughout a drag.
+export component TrackDragArea inherits TouchArea {
+    scroll-event(e) => {
+        if (!App.drag-active || e.delta-y == 0px) { return reject; }
+        if (App.drag-x < App.drop-panel-width) {
+            App.panel-wheel += e.delta-y;
+        } else if (App.drag-over-page && App.view == "grid") {
+            App.grid-wheel += e.delta-y;
+        } else {
+            return reject;
+        }
+        App.wheel-at-y = App.drag-y;
+        return accept;
     }
 }
 

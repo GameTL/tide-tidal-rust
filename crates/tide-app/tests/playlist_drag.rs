@@ -15,6 +15,15 @@ fn move_to(win: &slint::Window, x: f32, y: f32) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
 }
 
+fn scroll(win: &slint::Window, x: f32, y: f32, delta_y: f32) {
+    win.dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(x, y),
+        delta_x: 0.,
+        delta_y,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+}
+
 fn press(win: &slint::Window, x: f32, y: f32) {
     move_to(win, x, y);
     win.dispatch_event(WindowEvent::PointerPressed {
@@ -33,7 +42,7 @@ fn release(win: &slint::Window, x: f32, y: f32) {
 
 type Adds = Rc<RefCell<Vec<(String, String, String)>>>;
 
-/// 1440x900, logged in, "Fixture track" playing, eight playlists of which the
+/// 1440x900, logged in, "Fixture track" playing, thirty playlists of which the
 /// first five are the recent ones.
 fn fixture() -> (MainWindow, Adds, Rc<Cell<u32>>) {
     i_slint_backend_testing::init_no_event_loop();
@@ -48,7 +57,7 @@ fn fixture() -> (MainWindow, Adds, Rc<Cell<u32>>) {
     app.set_current_id("123".into());
     app.set_np_title("Fixture track".into());
     app.set_np_artist("Fixture artist".into());
-    let playlists: Vec<CardData> = (0..8)
+    let playlists: Vec<CardData> = (0..30)
         .map(|i| CardData {
             id: format!("p{i}").into(),
             kind: "playlist".into(),
@@ -94,6 +103,30 @@ fn list_top(win: &slint::Window, app: &App) -> f32 {
     app.invoke_drag_cancel();
     release(win, 120., top);
     top
+}
+
+#[test]
+fn scrolling_while_holding_a_track_retargets_the_drop() {
+    let (ui, adds, _) = fixture();
+    let app = ui.global::<App>();
+    let win = ui.window();
+    let y = list_top(win, &app) + 2. * ROW + 20.;
+    press(win, 46., 850.);
+    move_to(win, 120., y);
+    assert_eq!(app.get_drop_target(), "p2");
+    scroll(win, 120., y, -ROW);
+    assert_eq!(app.get_drop_target(), "p3");
+    scroll(win, 120., y, -ROW);
+    assert_eq!(app.get_drop_target(), "p4");
+    scroll(win, 120., y, 10_000.);
+    assert_eq!(app.get_drop_target(), "p2");
+    for _ in 0..8 {
+        scroll(win, 120., y, -ROW / 2.);
+    }
+    assert_eq!(app.get_drop_target(), "p6");
+    release(win, 120., y);
+    assert_eq!(adds.borrow().len(), 1);
+    assert_eq!(adds.borrow()[0].2, "p6");
 }
 
 #[test]
@@ -219,9 +252,11 @@ fn track_name_in_the_player_bar_drags_too() {
     move_to(win, 120., top + 3. * ROW + 20.);
     assert!(app.get_drag_active());
     assert_eq!(app.get_drop_target(), "p3");
+    scroll(win, 120., top + 3. * ROW + 20., -60.);
+    assert_eq!(app.get_drop_target(), "p4");
     release(win, 120., top + 3. * ROW + 20.);
     assert_eq!(adds.borrow().len(), 1);
-    assert_eq!(adds.borrow()[0].2, "p3");
+    assert_eq!(adds.borrow()[0].2, "p4");
 }
 
 #[test]
@@ -260,6 +295,8 @@ fn track_row_drags_to_a_playlist() {
             assert_eq!(app.get_drag_title(), "Row track 0");
             move_to(win, 120., top + ROW + 20.);
             assert_eq!(app.get_drop_target(), "p1");
+            scroll(win, 120., top + ROW + 20., -ROW);
+            assert_eq!(app.get_drop_target(), "p2");
             release(win, 120., top + ROW + 20.);
             break;
         }
@@ -271,10 +308,43 @@ fn track_row_drags_to_a_playlist() {
         [(
             "t0".to_string(),
             "Row track 0".to_string(),
-            "p1".to_string()
+            "p2".to_string()
         )]
     );
     assert_eq!(played.get(), 0, "dragging a row does not play it");
+}
+
+#[test]
+fn scrolling_a_held_track_only_moves_the_hovered_list() {
+    let (ui, adds, _) = fixture();
+    let app = ui.global::<App>();
+    let win = ui.window();
+    let top = list_top(win, &app);
+    app.set_view("grid".into());
+    let cards = app.get_own_playlists();
+    app.set_grid_cards(cards.clone());
+    app.set_grid_groups(ModelRc::new(VecModel::from(vec![SectionData {
+        cards,
+        ..Default::default()
+    }])));
+    press(win, 46., 850.);
+    move_to(win, 600., 400.);
+    scroll(win, 600., 400., -60.);
+    assert_eq!(app.get_scroll_y(), -60.);
+
+    let y = top + 20.;
+    move_to(win, 120., y);
+    assert_eq!(app.get_drop_target(), "p0");
+    scroll(win, 120., y, -ROW);
+    // The top edge must not undo a manual scroll under a stationary pointer.
+    for _ in 0..5 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(17));
+    }
+    assert_eq!(app.get_drop_target(), "p1");
+    assert_eq!(app.get_scroll_y(), -60.);
+    app.invoke_drag_cancel();
+    release(win, 120., y);
+    assert!(adds.borrow().is_empty());
 }
 
 #[test]
