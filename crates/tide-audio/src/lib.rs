@@ -1669,7 +1669,7 @@ fn blend_into_next(
     normalize: Normalization,
 ) -> Option<AudioSource> {
     let Some(mut next) = shared.open_next() else {
-        src.ready.extend(src.tail.drain(..));
+        src.ready.append(&mut src.tail);
         return None;
     };
     let mut tail: Vec<f32> = src.tail.drain(..).collect();
@@ -1770,7 +1770,7 @@ fn decoder_loop(shared: Arc<Shared>) {
                 }
             } else if !src.tail.is_empty() {
                 // Crossfade was turned off meanwhile: what was held plays out as it is.
-                src.ready.extend(src.tail.drain(..));
+                src.ready.append(&mut src.tail);
                 src.ready.extend(chunk.drain(..));
             }
             if src.ended && !src.tail.is_empty() {
