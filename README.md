@@ -47,8 +47,15 @@ without an admin prompt, adds TIDE to the Start menu, and uninstalls from
 Settings › Apps. Windows on Arm runs it too. TIDE isn't code-signed, so
 SmartScreen asks once: click **More info**, then **Run anyway**.
 
-Sample-rate switching, the Liquid Glass player bar, media keys, music videos
-and in-app updates are macOS-only for now.
+Use **Help → Check for Updates…** to check manually. TIDE also checks at
+startup and every six hours. **Update now** verifies the signed installer
+download and restarts TIDE. Older Windows builds need a one-time manual upgrade.
+
+Closing TIDE stops playback and exits. Minimize to keep listening. Opening
+TIDE again brings the existing window forward.
+
+Sample-rate switching, the Liquid Glass player bar, media keys and music videos
+are macOS-only for now.
 
 ## Features
 

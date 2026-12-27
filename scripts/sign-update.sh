@@ -1,5 +1,5 @@
 #!/bin/sh
-# Write the over-the-air update manifest (latest.json) for a TIDE.app zip.
+# Write the over-the-air update manifest (latest.json) for a macOS zip or Windows installer.
 #
 #   sh scripts/sign-update.sh ZIP VERSION URL > latest.json
 #
@@ -49,7 +49,12 @@ version=${2#v}
 url=$3
 
 sha=$(openssl dgst -sha256 -r "$zip" | cut -d' ' -f1)
-printf 'TIDE update v1\n%s\n%s\n' "$version" "$sha" > "$tmp/message"
+case "${TIDE_UPDATE_PLATFORM:-macos}" in
+    macos) domain="TIDE update v1" ;;
+    windows-x64) domain="TIDE windows-x64 update v1" ;;
+    *) echo "Unknown update platform" >&2; exit 1 ;;
+esac
+printf '%s\n%s\n%s\n' "$domain" "$version" "$sha" > "$tmp/message"
 signature=$(openssl pkeyutl -sign -rawin -inkey "$key" -in "$tmp/message" | base64 | tr -d '\n')
 
 printf '{\n  "version": "%s",\n  "url": "%s",\n  "sha256": "%s",\n  "signature": "%s"\n}\n' \
