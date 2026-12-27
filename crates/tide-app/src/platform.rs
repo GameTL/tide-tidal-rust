@@ -49,7 +49,9 @@ pub fn configure_backend() {
                 #[cfg(windows)]
                 let attrs = {
                     use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
-                    attrs.with_undecorated_shadow(true)
+                    attrs
+                        .with_class_name("TIDE.MainWindow")
+                        .with_undecorated_shadow(true)
                 };
                 attrs.with_decorations(false)
             })
@@ -1417,6 +1419,42 @@ fn is_double_click() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn is_double_click() -> bool {
     false
+}
+
+#[cfg(windows)]
+pub fn claim_instance() -> std::io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+            UI::WindowsAndMessaging::{
+                FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            },
+        },
+        core::w,
+    };
+    // The kernel releases the last handle even on a crash. Local scopes it to
+    // this interactive session so another signed-in user can still run TIDE.
+    unsafe {
+        let raw = CreateMutexW(std::ptr::null(), 0, w!(r"Local\GameTL.TIDE"));
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle::from_raw_handle(raw);
+        if !existing {
+            return Ok(Some(handle));
+        }
+        let hwnd = FindWindowW(w!("TIDE.MainWindow"), std::ptr::null());
+        if !hwnd.is_null() {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+    Ok(None)
 }
 
 /// Use the system's momentum for trackpads and other precise scrolling devices,

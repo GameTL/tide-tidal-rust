@@ -58,3 +58,6 @@ winresource = "0.1"
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.18.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

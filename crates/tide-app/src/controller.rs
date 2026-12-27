@@ -3456,6 +3456,15 @@ impl Ui {
 
     // ------------------------------------------------------------ window lifecycle
 
+    // Caption X, Alt+F4, Ctrl+W and File → Close all use this path.
+    #[cfg(windows)]
+    pub fn close_window(self: &Rc<Self>) {
+        // Like Quit on macOS, run the registered audio cleanup without waiting
+        // for Tokio's blocking downloads or device threads to finish.
+        std::process::exit(0);
+    }
+
+    #[cfg(not(windows))]
     /// ⌘W / File ▸ Close Window: the window goes away, TIDE keeps playing.
     /// Hiding destroys the native window and its GPU surfaces (see
     /// `platform::destroy_window_on_hide`); the Dock icon brings it back.
@@ -3484,6 +3493,7 @@ impl Ui {
     }
 
     /// Drop what only the window needs before it goes away.
+    #[cfg(not(windows))]
     fn enter_background(self: &Rc<Self>) {
         #[cfg(target_os = "macos")]
         {

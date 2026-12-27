@@ -63,6 +63,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_cli(args).await;
     }
 
+    #[cfg(windows)]
+    let Some(_instance) = platform::claim_instance()? else {
+        return Ok(());
+    };
+
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         log = ?logfile::path(),
@@ -136,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         platform::configure_app_icon();
         platform::configure_menu();
     }
-    // Closing the window (⌘W, the close button) only hides it; TIDE keeps
+    // On macOS closing the window (⌘W, the close button) only hides it; TIDE keeps
     // playing until ⌘Q, which exits the process from the app menu.
     #[cfg(target_os = "macos")]
     window_state::place_before_show(main_window.window(), &ctx);
