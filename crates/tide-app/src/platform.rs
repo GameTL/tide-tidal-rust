@@ -49,7 +49,9 @@ pub fn configure_backend() {
                 #[cfg(windows)]
                 let attrs = {
                     use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
-                    attrs.with_undecorated_shadow(true)
+                    attrs
+                        .with_class_name("TIDE.MainWindow")
+                        .with_undecorated_shadow(true)
                 };
                 attrs.with_decorations(false)
             })
@@ -86,7 +88,7 @@ pub fn resize_window(win: &MainWindow, edge: &str) {
 /// it off). Set in `configure_backend`.
 static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The Liquid Glass switch (Settings > Performance & storage): 0 not used
+/// The Liquid Glass switch (Settings > Performance): 0 not used
 /// yet, 1 off, 2 on.
 static GLASS_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -1419,6 +1421,61 @@ fn is_double_click() -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn claim_instance() -> std::io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+            UI::WindowsAndMessaging::{
+                FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            },
+        },
+        core::w,
+    };
+    // The kernel releases the last handle even on a crash. Local scopes it to
+    // this interactive session so another signed-in user can still run TIDE.
+    unsafe {
+        let raw = CreateMutexW(std::ptr::null(), 0, w!(r"Local\GameTL.TIDE"));
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle::from_raw_handle(raw);
+        if !existing {
+            return Ok(Some(handle));
+        }
+        let hwnd = FindWindowW(w!("TIDE.MainWindow"), std::ptr::null());
+        if !hwnd.is_null() {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(any(windows, test))]
+fn wheel_distance(notches: f32, lines: u32, page: f32) -> f32 {
+    // Keep fractional detents from high-resolution wheels and precision pads.
+    notches
+        * if lines == u32::MAX {
+            page
+        } else {
+            (lines as f32 * 40.0).min(page)
+        }
+}
+
+#[test]
+fn windows_wheel_tracks_system_settings() {
+    assert_eq!(wheel_distance(-1., 3, 800.), -120.);
+    assert_eq!(wheel_distance(0.125, 3, 800.), 15.);
+    assert_eq!(wheel_distance(1., 0, 800.), 0.);
+    assert_eq!(wheel_distance(1., u32::MAX, 800.), 800.);
+}
+
 /// Use the system's momentum for trackpads and other precise scrolling devices,
 /// and drive window moves started from the chrome.
 pub fn configure_input(window: &slint::Window, ctx: std::sync::Arc<crate::controller::Ctx>) {
@@ -1520,6 +1577,35 @@ pub fn configure_input(window: &slint::Window, ctx: std::sync::Arc<crate::contro
                 }
             }
             _ => {}
+        }
+        #[cfg(windows)]
+        if let WindowEvent::MouseWheel {
+            delta: slint::winit_030::winit::event::MouseScrollDelta::LineDelta(x, y),
+            ..
+        } = *event
+            && y != 0.0
+            && let Some(at) = pointer
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+            };
+            let mut lines = 3u32;
+            // Read at input time so changing Windows Settings takes effect immediately.
+            unsafe {
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0);
+            }
+            let scale = window.scale_factor();
+            let at = at.to_logical::<f32>(scale as f64);
+            let dy = wheel_distance(y, lines, window.size().height as f32 / scale);
+            // Direct dispatch skips Slint's extra wheel animation.
+            if dy != 0.0 || x != 0.0 {
+                window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(at.x, at.y),
+                    delta_x: x * 60.0,
+                    delta_y: dy,
+                });
+            }
+            return EventResult::PreventDefault;
         }
         let percent = ctx.settings.read().unwrap().zoom_percent;
         if crate::zoom::window_event(window, event, percent) == EventResult::PreventDefault {

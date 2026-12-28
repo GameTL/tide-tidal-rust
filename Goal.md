@@ -36,7 +36,7 @@ Primary user milestone: **Able to log in (OAuth PKCE in the browser, device code
   - Boot time is sub-50ms because UI renders directly from local SQLite.
   - No network requests needed to display already-cached playlists or albums.
 - **Transparent Audio Stream Cache**:
-  - Located in `~/Library/Caches/tidal-rust/audio/`.
+  - Encrypted, in `~/Library/Caches/tidal-rust/vault/` or the drives and folders chosen in Settings.
   - When streaming any track, raw audio chunks/files (FLAC / DASH) are written transparently to disk.
   - If a track exists in local cache, it streams directly from SSD storage. **Zero network calls, zero bandwidth waste, zero phoning home.** There is no telemetry; the only background network use is the optional "Keep most played offline" download described below.
   - Size limit set in Settings (20 GB by default). When the cache is full, the tracks played least are removed first: every play counts, and a play loses half its weight every 30 days, so the cache follows what is listened to now. Ties fall back to least recently used. The track that is playing is never removed.

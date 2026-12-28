@@ -211,7 +211,7 @@ jobs:
           if-no-files-found: error
 
   # Linux ships the bare binary in tarballs that the Homebrew cask installs;
-  # Windows ships an installer (scripts/windows-installer.iss). Neither updates itself over the air (no TIDE_UPDATES).
+  # Windows ships an installer (scripts/windows-installer.iss). Only Windows enables in-app updates here.
   # ELF and PE have no universal format, so Linux gets one tarball per
   # architecture (the cask picks); Windows on Arm runs the x64 build.
   build-desktop:
@@ -254,6 +254,7 @@ jobs:
       - name: Build and package
         env:
           NEXT: ${{ needs.resolve-version.outputs.next }}
+          TIDE_UPDATES: ${{ runner.os == 'Windows' && '1' || '0' }}
           # Windows: link the C runtime in, so TIDE.exe needs no VC++ redistributable.
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: |
@@ -363,7 +364,10 @@ jobs:
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${NEXT}/${zip_name}"
           sh scripts/sign-update.sh "dist/$zip_name" "$NEXT" "$url" > dist/latest.json
           cat dist/latest.json
-          echo "assets=dist/$zip_name dist/latest.json" >> "$GITHUB_OUTPUT"
+          setup="TIDE-${NEXT#v}-windows-x64-setup.exe"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${NEXT}/${setup}"
+          TIDE_UPDATE_PLATFORM=windows-x64 sh scripts/sign-update.sh "dist/$setup" "$NEXT" "$url" > dist/latest-windows-x64.json
+          echo "assets=dist/$zip_name dist/latest.json dist/latest-windows-x64.json" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub release
         env:

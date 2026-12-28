@@ -1,5 +1,5 @@
 import { Palette } from "std-widgets.slint";
-import { App, Theme, TrackData, QueueSelection, TrackSortColumn, CardData, SectionData, LyricLine, SourceFormat, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption } from "common.slint";
+import { App, Theme, TrackData, QueueSelection, TrackSortColumn, CardData, SectionData, LyricLine, SourceFormat, SignalStage, ErrorEntry, LogEntry, CreditLine, MemPart, MemSample, EqBand, EqHit, UpsampleOption, VolumeRow, StorageRow } from "common.slint";
 import { Sidebar, TopBar, PlayerBar, PhoneDock, DebugPanel, ErrorAlert, UpdateToast, CreateDialog, EditPlaylistDialog, PlaylistDrop, DragChip } from "chrome.slint";
 import { HomeView, TracksView, GridView, StubView, NowPlayingView, LoginView, ModulesPage, CollectionView } from "views.slint";
 import { FeedView } from "feed.slint";
@@ -7,6 +7,7 @@ import { VideoView } from "video.slint";
 import { SettingsView } from "settings.slint";
 import { DspView } from "dsp.slint";
 import { ContextMenu } from "context-menu.slint";
+import { AddStorageDialog } from "add-storage.slint";
 import { Typography } from "@typography";
 import "../assets/inter/Inter.ttf";
 import { DesktopMenu, WindowEdges } from "desktop-menu.slint";
@@ -36,7 +37,7 @@ export component MainWindow inherits Window {
     // The single-key page shortcuts (Navigation menu, and
     // platform::configure_input off the native menu) stay out of text fields,
     // menus, dialogs and the video player.
-    property <bool> page-keys: App.logged-in && !App.menu-open && !App.command-menu-open && App.create-kind == "" && !App.video-open && !TextInputInterface.text-input-focused;
+    property <bool> page-keys: App.logged-in && !App.menu-open && !App.command-menu-open && App.create-kind == "" && !App.add-storage-open && !App.video-open && !TextInputInterface.text-input-focused;
 
     // The arrangement follows the width (see App.compact-layout).
     init => {
@@ -205,6 +206,7 @@ export component MainWindow inherits Window {
                     if (App.queue-dragging) { App.queue-dragging = false; }
                     else if (App.drag-active) { App.drag-cancel(); }
                     else if (App.create-kind != "") { App.create-kind = ""; }
+                    else if (App.add-storage-open) { App.add-storage-open = false; }
                     else if (App.menu-open) { App.escape-menu(); }
                     else if (TextInputInterface.text-input-focused) { App.edit("blur"); }
                     else if (App.video-open) { App.close-video(); }
@@ -488,6 +490,10 @@ export component MainWindow inherits Window {
         }
 
         if App.create-kind != "" && App.create-kind != "edit-playlist" && !App.capturing: CreateDialog {
+            width: parent.width;
+            height: parent.height;
+        }
+        if App.add-storage-open && !App.capturing: AddStorageDialog {
             width: parent.width;
             height: parent.height;
         }

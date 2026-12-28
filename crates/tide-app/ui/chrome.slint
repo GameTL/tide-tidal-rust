@@ -2,7 +2,7 @@
 import { TrackMenuButton } from "context-menu.slint";
 import { HoverTip } from "common.slint";
 import { ScrollView } from "std-widgets.slint";
-import { CreateButton, App, Theme, Kbd, Keys, EditableInput, Icon, IconButton, CircleButton, DebugButton, Cover, CardArt, CardData, ExplicitBadge, ArtistLinks, Slider, DragArea, Toggle, TideLoader } from "common.slint";
+import { CreateButton, App, Theme, Kbd, Keys, EditableInput, Icon, IconButton, CircleButton, DebugButton, Cover, CardArt, CardData, ExplicitBadge, ArtistLinks, Slider, DragArea, TrackDragArea, Toggle, TideLoader } from "common.slint";
 
 export component NavItem inherits Rectangle {
     // Icon only (the narrow sidebar).
@@ -364,11 +364,19 @@ export component PlaylistDrop inherits Rectangle {
     property <length> edge: 64px;
     property <length> max-scroll: max(0px, list.content-height - list.height);
     property <float> pull: !over ? 0 : py < edge ? (edge - py) / edge : py > list.height - edge ? (list.height - edge - py) / edge : 0;
+    function scroll-by(delta: length) {
+        list.content-y = clamp(list.content-y + delta, -root.max-scroll, 0px);
+    }
+    property <length> wheel: App.panel-wheel;
+    changed wheel => {
+        if (root.over) { root.scroll-by(root.wheel); }
+        App.panel-wheel = 0px;
+    }
     Timer {
         interval: 16ms;
-        running: root.pull != 0 && root.max-scroll > 0;
+        running: root.pull != 0 && root.max-scroll > 0 && App.drag-y != App.wheel-at-y;
         triggered => {
-            list.content-y = clamp(list.content-y + root.pull * 16px, -root.max-scroll, 0px);
+            root.scroll-by(root.pull * 16px);
         }
     }
 
@@ -1555,6 +1563,35 @@ export component HeaderTools inherits Rectangle {
                 Rectangle {
                     height: 38px;
                     border-radius: 6px;
+                    background: dta.has-hover ? #2a2a2a : transparent;
+                    dta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            App.set-downloaded-only(!App.downloaded-only);
+                        }
+                    }
+
+                    Text {
+                        x: 10px;
+                        text: "Download mode";
+                        color: Theme.text;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+
+                    Toggle {
+                        x: parent.width - self.width - 10px;
+                        y: (parent.height - self.height) / 2;
+                        on: App.downloaded-only;
+                        toggled(v) => {
+                            App.set-downloaded-only(v);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 38px;
+                    border-radius: 6px;
                     background: lta.has-hover ? #2a2a2a : transparent;
                     lta := TouchArea {
                         mouse-cursor: pointer;
@@ -2022,7 +2059,7 @@ component PlayerLink inherits Rectangle {
         }
     }
 
-    ta := TouchArea {
+    ta := TrackDragArea {
         mouse-cursor: App.drag-active ? grabbing : root.clickable ? pointer : default;
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
@@ -2456,7 +2493,7 @@ export component PlayerBar inherits Rectangle {
         height: App.art-slot-size;
         if !App.has-track: Cover { source: App.np-cover; }
         // Click opens Now Playing; dragged, the track goes to a playlist.
-        TouchArea {
+        TrackDragArea {
             mouse-cursor: App.drag-active ? grabbing : pointer;
             pointer-event(e) => {
                 if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
@@ -2977,7 +3014,7 @@ export component PhoneDock inherits Rectangle {
         // The artwork is Now Playing's (it grows from here); the video is the
         // video view's. Clicking the row opens either; dragged, the track
         // goes to a playlist, as from the player bar.
-        TouchArea {
+        TrackDragArea {
             mouse-cursor: App.drag-active ? grabbing : pointer;
             pointer-event(e) => {
                 if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {

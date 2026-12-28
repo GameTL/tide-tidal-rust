@@ -71,6 +71,29 @@ export struct SectionData {
     tracks: [TrackData],
 }
 
+// One place audio may be saved, in Settings.
+// A drive offered when adding a location.
+export struct VolumeRow {
+    name: string,
+    detail: string,
+    path: string,
+    // Where TIDE suggests keeping music on it.
+    recommended: string,
+}
+
+export struct StorageRow {
+    // Fill order; 0 when switched off.
+    priority: int,
+    name: string,
+    detail: string,
+    // Size limit in GB.
+    limit: string,
+    enabled: bool,
+    connected: bool,
+    // This computer's own cache cannot be taken off the list.
+    removable: bool,
+}
+
 export struct SourceFormat {
     rate: string,
     depth: string,
@@ -383,6 +406,10 @@ export global App {
     // Pointer position, in window coordinates.
     out property <length> drag-x;
     out property <length> drag-y;
+    in-out property <length> panel-wheel;
+    in-out property <length> grid-wheel;
+    // Let manual scrolling take priority over edge scrolling until the pointer moves.
+    in-out property <length> wheel-at-y: -1px;
     // The playlist under the pointer, "" for none, and who says so: "panel"
     // (PlaylistDrop's rows) or "grid" (playlist cards on a grid page). Each
     // clears only what it set, so moving from one to the other never ends up
@@ -410,6 +437,9 @@ export global App {
             drop-target = "";
             drop-title = "";
             drop-source = "";
+            panel-wheel = 0px;
+            grid-wheel = 0px;
+            wheel-at-y = -1px;
             drag-active = true;
         }
         if (drag-active) {
@@ -903,14 +933,30 @@ export global App {
     // TIDE cannot read the address from this browser: show the copy and paste steps.
     in property <bool> pkce-manual: false;
     in property <bool> pkce-offer-safari: false;
-    in-out property <string> cache-max: "20";
+    in property <[StorageRow]> storage;
+    callback storage-move(int, int);
+    callback storage-toggle(int, bool);
+    callback storage-limit(int, string);
+    callback storage-remove(int);
+    callback storage-open(int);
+    callback storage-add();
+    // The add-a-location dialog: drive first (add-volume -1), then folder.
+    in-out property <bool> add-storage-open;
+    in-out property <int> add-volume: -1;
+    in property <[VolumeRow]> add-volumes;
+    callback storage-use-recommended(string);
+    callback storage-choose-folder(string);
+    // Download mode: show only what plays without the network.
+    in property <bool> downloaded-only;
+    callback set-downloaded-only(bool);
+    // The context menu's track or card is already a download.
+    in property <bool> menu-downloaded;
     in property <bool> keep-most-played: true;
     in property <bool> fancy-animation;
     // The Liquid Glass setting; `glass` is whether the bar is glass right now.
     in property <bool> liquid-glass: true;
     in property <bool> glass-available: true;
     callback pkce-start-safari();
-    callback set-cache-max(string);
     callback set-keep-most-played(bool);
     callback set-fancy-animation(bool);
     callback set-liquid-glass(bool);
@@ -932,7 +978,6 @@ export global App {
     callback set-show-key-letters(bool);
     callback set-show-audio-metadata(bool);
     callback clear-cache();
-    callback open-cache-folder();
     callback pkce-start();
     callback pkce-finish(string);
 }
@@ -1689,6 +1734,22 @@ export component Slider inherits Rectangle {
         height: 12px;
         border-radius: 6px;
         background: white;
+    }
+}
+
+// The pressed area keeps receiving wheel and trackpad events throughout a drag.
+export component TrackDragArea inherits TouchArea {
+    scroll-event(e) => {
+        if (!App.drag-active || e.delta-y == 0px) { return reject; }
+        if (App.drag-x < App.drop-panel-width) {
+            App.panel-wheel += e.delta-y;
+        } else if (App.drag-over-page && App.view == "grid") {
+            App.grid-wheel += e.delta-y;
+        } else {
+            return reject;
+        }
+        App.wheel-at-y = App.drag-y;
+        return accept;
     }
 }
 

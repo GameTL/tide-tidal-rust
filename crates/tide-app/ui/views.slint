@@ -4,7 +4,7 @@ import { TrackMenuButton } from "context-menu.slint";
 import { HeaderTools, SearchField, NavItem, SidebarPlaylist } from "chrome.slint";
 import { MinimizeButton } from "common.slint";
 import { MaxLogin } from "settings.slint";
-import { App, Theme, EditableInput, Icon, Kbd, IconButton, DebugButton, Cover, CardArt, CardData, TrackData, TrackSortColumn, SectionData, ExplicitBadge, QualityBadge, TitleWithQuality, ArtistLinks, PillButton, DragArea, MenuPanel, MenuRow, CreateButton, Toggle, TideLoader } from "common.slint";
+import { App, Theme, EditableInput, Icon, Kbd, IconButton, DebugButton, Cover, CardArt, CardData, TrackData, TrackSortColumn, SectionData, ExplicitBadge, QualityBadge, TitleWithQuality, ArtistLinks, PillButton, DragArea, TrackDragArea, MenuPanel, MenuRow, CreateButton, Toggle, TideLoader } from "common.slint";
 
 // ---------------------------------------------------------------- items
 //
@@ -1093,7 +1093,7 @@ component TrackRow inherits Rectangle {
         easing: ease-out;
     }
     // Dragged by its name or artwork, the track goes to a playlist.
-    ta := TouchArea {
+    ta := TrackDragArea {
         pointer-event(e) => {
             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                 more.open-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -2520,9 +2520,15 @@ export component GridView inherits Rectangle {
     property <length> card-w: (w - (cols - 1) * gap) / cols;
     // Profiles have no subtitle line under the name.
     property <length> cell-h: App.grid-kind == "videos" ? card-w * 9 / 16 + 100px + gap : card-w + (App.grid-kind == "profiles" ? 40px : 76px) + gap;
-    // While a track is dragged over the page, holding it near the top or
-    // bottom scrolls the grid (the wheel goes to the area that holds the
-    // pointer), faster the closer to the edge.
+    // A held track can scroll the grid by wheel or by hovering near an edge.
+    function scroll-by(delta: length) {
+        App.scroll-y = clamp(App.scroll-y + delta, min(0px, sv.visible-height - sv.content-height), 0px);
+    }
+    property <length> wheel: App.grid-wheel;
+    changed wheel => {
+        root.scroll-by(root.wheel);
+        App.grid-wheel = 0px;
+    }
     property <length> drag-edge: 72px;
     property <length> drag-top: App.pane-y + 64px;
     property <length> drag-bottom: App.pane-y + App.pane-height - App.bar-inset;
@@ -2531,9 +2537,9 @@ export component GridView inherits Rectangle {
         : App.drag-y > drag-bottom - drag-edge ? (drag-bottom - drag-edge - App.drag-y) / drag-edge : 0;
     Timer {
         interval: 16ms;
-        running: root.drag-pull != 0;
+        running: root.drag-pull != 0 && App.drag-y != App.wheel-at-y;
         triggered => {
-            App.scroll-y = clamp(App.scroll-y + root.drag-pull * 18px, min(0px, sv.visible-height - sv.content-height), 0px);
+            root.scroll-by(root.drag-pull * 18px);
         }
     }
     sv := ScrollView {

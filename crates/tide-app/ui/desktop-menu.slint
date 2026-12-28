@@ -53,6 +53,9 @@ export component DesktopMenu inherits Rectangle {
         { label: "Save for Later", hint: "", action: "later", available: App.logged-in },
     ] : root.category == 5 ? [
         { label: "Minimize", hint: "Ctrl+M", action: "minimize", available: true },
+    ] : Platform.os == OperatingSystemType.windows ? [
+        { label: "Check for Updates…", hint: "", action: "updates", available: true },
+        { label: "TIDAL Help", hint: "", action: "help", available: true },
     ] : [
         { label: "TIDAL Help", hint: "", action: "help", available: true },
     ];

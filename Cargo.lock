@@ -764,6 +764,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
 ]
@@ -779,6 +780,17 @@ dependencies = [
  "num-traits",
  "wasm-bindgen",
  "windows-link",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "inout",
 ]
 
 [[package]]
@@ -2809,6 +2821,15 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -5831,7 +5852,7 @@ dependencies = [
 
 [[package]]
 name = "tide-api"
-version = "1.2.13"
+version = "1.2.16"
 dependencies = [
  "anyhow",
  "dirs",
@@ -5846,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "tide-app"
-version = "1.2.13"
+version = "1.2.16"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5874,15 +5895,17 @@ dependencies = [
  "tide-audio",
  "tide-cache",
  "tide-macos",
+ "tide-vault",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "tide-audio"
-version = "1.2.13"
+version = "1.2.16"
 dependencies = [
  "anyhow",
  "cpal",
@@ -5890,29 +5913,32 @@ dependencies = [
  "serde",
  "symphonia",
  "thiserror 2.0.21",
+ "tide-vault",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "tide-cache"
-version = "1.2.13"
+version = "1.2.16"
 dependencies = [
  "anyhow",
  "dirs",
+ "libc",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tide-api",
+ "tide-vault",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "tide-macos"
-version = "1.2.13"
+version = "1.2.16"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -5923,6 +5949,14 @@ dependencies = [
  "objc2-media-player",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "tide-vault"
+version = "1.2.16"
+dependencies = [
+ "chacha20",
+ "getrandom 0.3.4",
 ]
 
 [[package]]

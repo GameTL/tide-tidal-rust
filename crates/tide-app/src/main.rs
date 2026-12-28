@@ -10,6 +10,8 @@ mod queue;
 mod search;
 mod signal;
 mod update;
+mod vault_key;
+mod volumes;
 #[cfg(target_os = "macos")]
 mod window_state;
 mod zoom;
@@ -63,6 +65,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_cli(args).await;
     }
 
+    #[cfg(windows)]
+    let Some(_instance) = platform::claim_instance()? else {
+        return Ok(());
+    };
+
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         log = ?logfile::path(),
@@ -97,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.boot(has_session);
     ui.start_token_refresh();
     ui.start_offline_keeper();
+    ui.start_downloads();
     ui.start_update_checks();
 
     let ticker = slint::Timer::default();
@@ -136,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         platform::configure_app_icon();
         platform::configure_menu();
     }
-    // Closing the window (⌘W, the close button) only hides it; TIDE keeps
+    // On macOS closing the window (⌘W, the close button) only hides it; TIDE keeps
     // playing until ⌘Q, which exits the process from the app menu.
     #[cfg(target_os = "macos")]
     window_state::place_before_show(main_window.window(), &ctx);
@@ -417,6 +425,8 @@ async fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 track.duration_secs % 60
             );
 
+            // Without the key the saved file could never be read again.
+            vault_key::install()?;
             let cache = AudioCache::new()?;
             let audio_file = if let Some(local_path) = cache.get_cached(&track.id, QUALITY_KEY) {
                 println!(

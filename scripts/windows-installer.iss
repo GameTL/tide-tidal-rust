@@ -60,3 +60,15 @@ Name: "{autoprograms}\TIDE"; Filename: "{app}\TIDE.exe"
 
 [Run]
 Filename: "{app}\TIDE.exe"; Description: "Launch TIDE"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\TIDE.exe"; Flags: nowait skipifnotsilent; Check: IsTideUpdate
+
+[Code]
+function IsTideUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/TIDEUPDATE') = 0 then
+      Result := True;
+end;

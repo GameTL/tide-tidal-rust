@@ -62,7 +62,8 @@ is exchanged over HTTPS and is useless afterwards.
 | Data | Location | Protection |
 | --- | --- | --- |
 | Library metadata, listening history, play counts, cache hit statistics, lyrics, preferences | `~/Library/Application Support/tidal-rust/library.db` | Mode `0600`, no tokens |
-| Audio you have played | `~/Library/Caches/tidal-rust/audio/` | Unencrypted audio files, no tokens |
+| Audio you have played or downloaded | `~/Library/Caches/tidal-rust/vault/`, and `tidal-rust/audio/` in folders you add | Encrypted (ChaCha20), no tokens |
+| Audio key | macOS Keychain (`io.github.GameTL.tide.audio-key`); elsewhere `audio.key`, mode `0600` | Never written to a storage drive |
 | Artwork | `~/Library/Caches/tidal-rust/images/` | Public images |
 
 The audio cache has a size limit you set in Settings and can be emptied
@@ -86,7 +87,10 @@ button, which adds or removes a track from your favourites.
   the macOS Keychain. Any program running as your macOS user can read
   `session.json`. Moving the tokens into the Keychain is the main planned
   improvement.
-- **No encryption at rest** beyond what FileVault provides for the disk.
+- **Saved audio is encrypted, not DRM.** A copied drive or folder cannot be
+  played without this computer's key. Anyone who controls your user account can
+  read that key or capture the audio while it plays. Everything else TIDE
+  stores is protected only by file permissions and FileVault.
 - **Third-party code handles the tokens.** Login and token refresh are
   implemented by the [`tidlers`](https://crates.io/crates/tidlers) crate,
   which also supplies the TIDAL client identifiers. Dependency versions are

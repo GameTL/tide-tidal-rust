@@ -1,0 +1,107 @@
+// Adding a storage location: the drive first, then the folder on it.
+import { App, Theme } from "common.slint";
+
+component Choice inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> primary;
+    callback clicked();
+    height: max(52px, labels.preferred-height);
+    border-radius: 10px;
+    border-width: root.primary ? 1px : 0px;
+    border-color: #5a5a5a;
+    background: ta.has-hover ? #333333 : #262626;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    labels := VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        alignment: center;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        if root.detail != "": Text {
+            text: root.detail;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component AddStorageDialog inherits Rectangle {
+    background: #000000b0;
+    // Nothing behind the dialog takes the pointer.
+    TouchArea {
+        clicked => { App.add-storage-open = false; }
+        scroll-event(_) => { return accept; }
+    }
+
+    Rectangle {
+        width: min(440px, parent.width - 32px);
+        height: content.preferred-height;
+        background: #1c1c1c;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: #2a2a2a;
+        TouchArea { }
+
+        content := VerticalLayout {
+            padding: 18px;
+            spacing: 8px;
+            Text {
+                text: App.add-volume < 0 ? "Choose a drive" : App.add-volumes[App.add-volume].name;
+                color: Theme.text;
+                font-size: 17px;
+                font-weight: 600;
+            }
+
+            if App.add-volume < 0: VerticalLayout {
+                spacing: 8px;
+                for volume[i] in App.add-volumes: Choice {
+                    title: volume.name;
+                    detail: volume.detail;
+                    clicked => { App.add-volume = i; }
+                }
+                Choice {
+                    title: "A folder on this Mac…";
+                    clicked => { App.storage-choose-folder(""); }
+                }
+            }
+
+            if App.add-volume >= 0: VerticalLayout {
+                spacing: 8px;
+                Choice {
+                    primary: true;
+                    title: "Use recommended folder";
+                    detail: App.add-volumes[App.add-volume].recommended;
+                    clicked => { App.storage-use-recommended(App.add-volumes[App.add-volume].path); }
+                }
+                Choice {
+                    title: "Choose another folder…";
+                    clicked => { App.storage-choose-folder(App.add-volumes[App.add-volume].path); }
+                }
+                Choice {
+                    title: "Back";
+                    clicked => { App.add-volume = -1; }
+                }
+            }
+
+            Choice {
+                title: "Cancel";
+                clicked => { App.add-storage-open = false; }
+            }
+        }
+    }
+}

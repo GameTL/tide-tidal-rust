@@ -60,6 +60,9 @@ fn gb_to_bytes(gb: f64) -> u64 {
     (gb.clamp(0.1, 4096.0) * 1024.0 * 1024.0 * 1024.0) as u64
 }
 
+mod storage;
+use storage::StorageLocation;
+
 /// User preferences, persisted in the local database.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -71,8 +74,12 @@ pub struct Settings {
     /// Draw each sidebar page's key letter white. Holding ⌘ shows them anyway.
     pub show_key_letters: bool,
     pub font_choice: String,
-    /// Size limit of the offline audio cache.
+    /// The single size limit of earlier versions; now one per location.
     pub cache_max_gb: f64,
+    /// Where audio is kept, in order of preference.
+    pub storage: Vec<StorageLocation>,
+    /// Show only what can be played without the network.
+    pub downloaded_only: bool,
     /// Re-download the most played tracks when they are missing from the cache.
     pub keep_most_played: bool,
     /// Switch the output device to each track's sample rate (bit-perfect).
@@ -126,6 +133,8 @@ impl Default for Settings {
             show_key_letters: true,
             font_choice: "default".into(),
             cache_max_gb: 20.0,
+            storage: Vec::new(),
+            downloaded_only: false,
             keep_most_played: true,
             rate_matching: true,
             restore_sample_rate: true,
@@ -181,6 +190,9 @@ impl Settings {
         settings.grid_size = settings.grid_size.clamp(0, 4);
         settings.zoom_percent = crate::zoom::normalize(settings.zoom_percent);
         settings.crossfade_secs = settings.crossfade_secs.clamp(1, 12);
+        if settings.storage.is_empty() {
+            settings.storage = vec![StorageLocation::internal(settings.cache_max_gb)];
+        }
         settings
     }
 
@@ -1311,6 +1323,17 @@ pub struct Ctx {
     downloads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Scrubber target for the in-flight start, so a click during buffering is honoured.
     desired_elapsed_ms: AtomicU64,
+    /// Nudges the download loop when there may be something to fetch.
+    download_wake: tokio::sync::Notify,
+    /// The audio key was loaded, so what is saved can be opened again.
+    key_ready: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioRequest {
+    Playback,
+    Prefetch,
+    Download,
 }
 
 impl Ctx {
@@ -1318,13 +1341,36 @@ impl Ctx {
         let meta = MetadataCache::new()?;
         let settings = Settings::load(&meta);
         let audio = AudioCache::new()?;
-        audio.set_max_bytes(gb_to_bytes(settings.cache_max_gb));
+        let key_ready = match crate::vault_key::install() {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("audio will not be saved: {e}");
+                false
+            }
+        };
+        storage::apply(&audio, &settings.storage, key_ready);
+        audio.remove_stale_partials();
+        audio.sweep_temp(&[]);
+        if key_ready {
+            storage::adopt_plain_audio();
+        }
+        Self::with_caches(svc, settings, meta, audio, ImageCache::new()?, key_ready)
+    }
+
+    fn with_caches(
+        svc: TidalService,
+        settings: Settings,
+        meta: MetadataCache,
+        audio: AudioCache,
+        images: ImageCache,
+        key_ready: bool,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         let player = AudioPlayer::new()?;
         player.set_rate_matching(settings.rate_matching);
         player.set_restore_sample_rate(settings.restore_sample_rate);
         player.set_crossfade(settings.crossfade_secs());
         player.set_normalization(settings.normalization());
-        Ok(Arc::new(Self {
+        let ctx = Arc::new(Self {
             settings: RwLock::new(settings),
             pkce: tokio::sync::Mutex::new(None),
             pkce_attempt: AtomicU64::new(0),
@@ -1332,7 +1378,7 @@ impl Ctx {
             api: RwLock::new(None),
             meta,
             audio,
-            images: ImageCache::new()?,
+            images,
             player,
             media: Mutex::new(None),
             play_gen: AtomicU64::new(0),
@@ -1343,7 +1389,11 @@ impl Ctx {
             ),
             downloads: Mutex::new(HashMap::new()),
             desired_elapsed_ms: AtomicU64::new(0),
-        }))
+            download_wake: tokio::sync::Notify::new(),
+            key_ready,
+        });
+        ctx.rescan();
+        Ok(ctx)
     }
 
     pub fn api(&self) -> Option<ApiHandle> {
@@ -1442,7 +1492,7 @@ impl Ctx {
         if let Some(known) = self.known_loudness(track_id) {
             return known;
         }
-        if self.player.normalization() == Normalization::Off {
+        if self.downloaded_only() || self.player.normalization() == Normalization::Off {
             return None;
         }
         let api = self.api()?;
@@ -1454,16 +1504,15 @@ impl Ctx {
 
     /// Local file for a track: straight from the SSD cache, else stream-and-save.
     pub async fn resolve_audio(&self, track_id: &str) -> Result<PathBuf, String> {
-        self.resolve_audio_for(track_id, true).await
+        self.resolve_audio_for(track_id, AudioRequest::Playback).await
     }
 
-    /// `for_playback` is false for background downloads, which must not count
-    /// towards the cache hit rate.
     async fn resolve_audio_for(
         &self,
         track_id: &str,
-        for_playback: bool,
+        request: AudioRequest,
     ) -> Result<PathBuf, String> {
+        let for_playback = request == AudioRequest::Playback;
         let lock = self
             .downloads
             .lock()
@@ -1474,10 +1523,24 @@ impl Ctx {
         let _one_download_per_track = lock.lock().await;
         let quality = self.settings.read().unwrap().quality.clone();
         let cache_key = quality.to_uppercase();
-        let cached = self.audio.get_cached(track_id, &cache_key);
+        // Without the network, or in download mode, any saved copy will do
+        // rather than the exact quality asked for.
+        let cached = self.audio.get_cached(track_id, &cache_key).or_else(|| {
+            (self.api().is_none()
+                || self.downloaded_only()
+                || self.meta.download_ids().contains(track_id))
+            .then(|| self.audio.get_any_quality(track_id))
+            .flatten()
+        });
         if for_playback {
             let _ = self.meta.record_cache_lookup(track_id, cached.is_some());
         }
+        // Fetching ahead is not playing: what is waiting on an absent drive is
+        // not copied elsewhere until it is.
+        self.audio.set_temporary(
+            track_id,
+            !for_playback && self.away_tracks().contains(track_id),
+        );
         let debug_gen = self.play_gen.load(Ordering::SeqCst);
         if let Some(path) = cached {
             tracing::info!(track_id, %cache_key, "Audio cache HIT: instant start from local SSD");
@@ -1491,6 +1554,9 @@ impl Ctx {
                 );
             }
             return Ok(path);
+        }
+        if request != AudioRequest::Download && self.downloaded_only() {
+            return Err("This track is no longer available locally".into());
         }
         if for_playback && let Some(path) = self.audio.get_playable(track_id, &cache_key) {
             tracing::info!(track_id, %cache_key, "Using in-progress partial cache for playback");
@@ -1601,7 +1667,11 @@ impl Ctx {
     pub fn trim_audio_cache(&self, also_keep: &[String]) {
         let mut protect = also_keep.to_vec();
         protect.extend(self.player.current_id());
-        match self.audio.evict(&self.meta.play_scores(), &protect) {
+        let downloads = self.meta.download_ids();
+        match self
+            .audio
+            .evict(&self.meta.play_scores(), &protect, &downloads)
+        {
             Ok(0) => {}
             Ok(removed) => {
                 tracing::info!(removed, "evicted least-played tracks from the audio cache")
@@ -1613,8 +1683,10 @@ impl Ctx {
     /// Tracks worth keeping offline that are currently missing from the cache.
     fn missing_most_played(&self) -> Vec<TrackItem> {
         let cache_key = self.settings.read().unwrap().quality.to_uppercase();
-        self.meta
-            .top_played(KEEP_OFFLINE_TOP, KEEP_OFFLINE_MIN_PLAYS)
+        let top = self
+            .meta
+            .top_played(KEEP_OFFLINE_TOP, KEEP_OFFLINE_MIN_PLAYS);
+        storage::background_candidates(top, &self.away_tracks())
             .into_iter()
             .filter(|t| self.audio.get_cached(&t.id, &cache_key).is_none())
             .collect()
@@ -1823,6 +1895,8 @@ struct State {
     shuffle: bool,
     repeat: i32,
     loading_track: bool,
+    /// Which storage locations were connected at the last tick.
+    drives: Vec<bool>,
     /// Ticks since playback stopped; the output device is handed back after a moment.
     idle_ticks: u32,
     tick_count: u32,
@@ -3456,6 +3530,15 @@ impl Ui {
 
     // ------------------------------------------------------------ window lifecycle
 
+    // Caption X, Alt+F4, Ctrl+W and File → Close all use this path.
+    #[cfg(windows)]
+    pub fn close_window(self: &Rc<Self>) {
+        // Like Quit on macOS, run the registered audio cleanup without waiting
+        // for Tokio's blocking downloads or device threads to finish.
+        std::process::exit(0);
+    }
+
+    #[cfg(not(windows))]
     /// ⌘W / File ▸ Close Window: the window goes away, TIDE keeps playing.
     /// Hiding destroys the native window and its GPU surfaces (see
     /// `platform::destroy_window_on_hide`); the Dock icon brings it back.
@@ -3484,6 +3567,7 @@ impl Ui {
     }
 
     /// Drop what only the window needs before it goes away.
+    #[cfg(not(windows))]
     fn enter_background(self: &Rc<Self>) {
         #[cfg(target_os = "macos")]
         {
@@ -4007,22 +4091,28 @@ impl Ui {
         bind!(on_set_show_key_letters, |ui, on| ui
             .update_settings(|s| s.show_key_letters = on));
         bind!(on_clear_cache, |ui| {
-            if let Err(e) = ui.ctx.audio.clear() {
+            if let Err(e) = ui.ctx.audio.clear(&ui.ctx.meta.download_ids()) {
                 tracing::warn!("could not clear the audio cache: {e}");
             }
+            ui.ctx.rescan();
             ui.present_settings();
-        });
-        bind!(on_open_cache_folder, |ui| {
-            let dir = ui.ctx.audio.dir();
-            let _ = std::fs::create_dir_all(dir);
-            if let Err(e) = std::process::Command::new("open").arg(dir).spawn() {
-                tracing::warn!("could not open the audio cache folder: {e}");
-            }
         });
         bind!(on_pkce_start, |ui| ui.pkce_start(None));
         bind!(on_pkce_start_safari, |ui| ui
             .pkce_start(Some(crate::platform::SAFARI)));
-        bind!(on_set_cache_max, |ui, text| ui.set_cache_max(&text));
+        bind!(on_storage_move, |ui, from, to| ui.storage_move(from, to));
+        bind!(on_storage_toggle, |ui, index, on| ui
+            .storage_toggle(index, on));
+        bind!(on_storage_limit, |ui, index, text| ui
+            .storage_limit(index, &text));
+        bind!(on_storage_remove, |ui, index| ui.storage_remove(index));
+        bind!(on_storage_open, |ui, index| ui.storage_open(index));
+        bind!(on_storage_add, |ui| ui.storage_add());
+        bind!(on_storage_use_recommended, |ui, volume| ui
+            .storage_use_recommended(&volume));
+        bind!(on_storage_choose_folder, |ui, volume| ui
+            .storage_choose_folder(&volume));
+        bind!(on_set_downloaded_only, |ui, on| ui.set_downloaded_only(on));
         bind!(on_set_rate_matching, |ui, on| {
             ui.update_settings(|s| s.rate_matching = on);
             // Re-opening the device can take a moment: keep it off the UI thread.
@@ -4555,6 +4645,10 @@ impl Ui {
     }
 
     fn set_sections(self: &Rc<Self>, sections: Vec<Section>) {
+        let sections = match self.saved() {
+            Some(saved) => saved.sections(sections),
+            None => sections,
+        };
         let (fav_ids, collection) = {
             let st = self.state.borrow();
             (st.fav_ids.clone(), st.collection.clone())
@@ -4600,6 +4694,10 @@ impl Ui {
     /// copy a page shows is drawn whole; a newer one from the server is patched
     /// in, so only what changed moves and new cards grow in where they belong.
     fn show_sections(self: &Rc<Self>, source: &str, page_gen: u64, sections: Vec<Section>) {
+        let sections = match self.saved() {
+            Some(saved) => saved.sections(sections),
+            None => sections,
+        };
         let outer = {
             let st = self.state.borrow();
             let same = st
@@ -4755,26 +4853,8 @@ impl Ui {
         app.set_normalize_volume(settings.normalize_volume);
         app.set_normalize_album(settings.normalize_album);
         app.set_grid_size(settings.grid_size.clamp(0, 4));
-        app.set_cache_max(format!("{}", settings.cache_max_gb).into());
-        let (tracks, bytes) = self.ctx.audio.usage();
-        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let (hits, misses) = self.ctx.meta.cache_hit_stats();
-        let hit_rate = if hits + misses == 0 {
-            String::new()
-        } else {
-            format!(
-                " · {:.0}% of plays came from the cache",
-                hits as f64 * 100.0 / (hits + misses) as f64
-            )
-        };
-        app.set_cache_info(
-            format!(
-                "{tracks} track{} · {gb:.2} GB of {} GB{hit_rate}",
-                if tracks == 1 { "" } else { "s" },
-                settings.cache_max_gb
-            )
-            .into(),
-        );
+        app.set_downloaded_only(settings.downloaded_only);
+        self.present_storage();
     }
 
     /// Hand crossfade and volume normalisation to the player and show them.
@@ -4926,7 +5006,7 @@ impl Ui {
                     ctx.set_api(svc.handle());
                     *ctx.svc.lock().await = svc;
                     // Cached files were fetched at the old quality cap.
-                    let _ = ctx.audio.clear();
+                    let _ = ctx.audio.clear(&ctx.meta.download_ids());
                     on_ui(move |ui| {
                         let app = ui.app();
                         app.set_max_login(true);
@@ -4962,22 +5042,6 @@ impl Ui {
         });
     }
 
-    /// Change the cache size limit from the Settings box (in GB).
-    fn set_cache_max(self: &Rc<Self>, text: &str) {
-        let parsed = text
-            .trim()
-            .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
-            .replace(',', ".")
-            .parse::<f64>();
-        if let Ok(gb) = parsed.map(|gb| (gb.clamp(0.5, 2000.0) * 10.0).round() / 10.0) {
-            self.ctx.audio.set_max_bytes(gb_to_bytes(gb));
-            self.update_settings(|s| s.cache_max_gb = gb);
-            // A smaller limit takes effect right away.
-            self.ctx.trim_audio_cache(&[]);
-        }
-        self.present_settings();
-    }
-
     /// Every so often, re-download the most played tracks that are no longer
     /// in the cache (after a clear, a quality change or an eviction), so the
     /// music played most is the music that starts instantly and works offline.
@@ -4986,13 +5050,14 @@ impl Ui {
             tokio::time::sleep(Duration::from_secs(45)).await;
             loop {
                 let enabled = ctx.settings.read().unwrap().keep_most_played;
-                if enabled && ctx.api().is_some() {
+                // Only when there is somewhere to keep them.
+                if enabled && ctx.api().is_some() && ctx.audio.save_location().is_some() {
                     // A few per round keeps this gentle on the connection.
                     for track in ctx.missing_most_played().into_iter().take(5) {
                         if !ctx.settings.read().unwrap().keep_most_played {
                             break;
                         }
-                        match ctx.resolve_audio_for(&track.id, false).await {
+                        match ctx.resolve_audio_for(&track.id, AudioRequest::Download).await {
                             Ok(_) => tracing::info!(title = %track.title, "kept a most-played track offline"),
                             Err(e) => tracing::warn!("could not keep {} offline: {e}", track.title),
                         }
@@ -5066,6 +5131,9 @@ impl Ui {
             cards.reverse();
             cards.sort_by_key(|card| card.kind != "folder");
         }
+        if let Some(saved) = self.saved() {
+            cards = saved.cards(&cards);
+        }
         app.set_sidebar_playlists(ModelRc::from(self.cards_model("sidebar", &cards, 96)));
     }
 
@@ -5076,10 +5144,12 @@ impl Ui {
 
     /// Draw the grid from what was loaded, with the current filter, sort and grouping.
     fn present_grid(self: &Rc<Self>) {
+        let saved = self.saved();
         let groups = {
             let st = self.state.borrow();
+            let shown = saved.map(|saved| saved.cards(&st.grid.all));
             arrange_pinned(
-                &st.grid.all,
+                shown.as_deref().unwrap_or(&st.grid.all),
                 &st.grid.pins,
                 &st.grid.filter,
                 &st.grid.sort,
@@ -5659,6 +5729,7 @@ impl Ui {
 
     /// Replace the track table.
     fn set_tracks(self: &Rc<Self>, tracks: Vec<TrackItem>, context: &str) {
+        let tracks = self.visible_tracks(tracks);
         {
             let mut st = self.state.borrow_mut();
             st.page_tracks = tracks;
@@ -5711,6 +5782,7 @@ impl Ui {
             self.set_tracks(tracks, context);
             return;
         };
+        let tracks = self.visible_tracks(tracks);
         let rows = {
             let mut st = self.state.borrow_mut();
             st.page_tracks = tracks;
@@ -6602,18 +6674,15 @@ impl Ui {
             Page::Tracks => {
                 app.set_view("tracks".into());
                 app.set_nav_key("tracks".into());
-                app.set_page_title("Tracks".into());
-                app.set_tracks_show_date(true);
+                let only = self.ctx.downloaded_only();
+                app.set_page_title(if only { "Downloaded" } else { "Tracks" }.into());
+                app.set_tracks_show_date(!only);
                 app.set_filter_text("".into());
                 self.apply_filter("");
             }
-            Page::Mixes => self.show_grid(
-                "mixes",
-                "mixes",
-                "Mixes",
-                page_gen,
-                |api| async move { api.mixes().await },
-            ),
+            Page::Mixes => self.show_grid("mixes", "mixes", "Mixes", page_gen, |api| async move {
+                api.mixes().await
+            }),
             Page::Playlists => self.show_grid(
                 "playlists",
                 "playlists",
@@ -6678,7 +6747,8 @@ impl Ui {
                     self.load_playlist_detail(id, page_gen);
                 }
                 if view == "artist" {
-                    self.load_artist_releases(id, page_gen);
+                    self.load_artist_releases(id, page_gen, false);
+                    self.load_artist_releases(id, page_gen, true);
                     self.load_related_artists(id, page_gen);
                     let video_id = id.clone();
                     self.load_shelf(
@@ -6705,10 +6775,15 @@ impl Ui {
                         }
                     });
                 }
-                let (kind, id) = (kind.clone(), id.clone());
-                self.show_track_list(&cache_key, title, page_gen, move |api| async move {
-                    api.tracks_of(&kind, &id).await
-                });
+                if let Some(saved) = self.saved() {
+                    app.set_loading(false);
+                    self.set_tracks(saved.card_tracks(&self.ctx.meta, &card), title);
+                } else {
+                    let (kind, id) = (kind.clone(), id.clone());
+                    self.show_track_list(&cache_key, title, page_gen, move |api| async move {
+                        api.tracks_of(&kind, &id).await
+                    });
+                }
             }
             Page::ArtistTracks(card) => {
                 app.set_view("detail".into());
@@ -6784,11 +6859,7 @@ impl Ui {
                     format!("search-catalog:{key}"),
                     page_gen,
                     move |api| async move { api.search_catalog(&catalog_query).await },
-                    |ui, mut cards: Vec<Card>| {
-                        ui.prioritize_search_results(&mut cards);
-                        ui.app()
-                            .set_search_cards(ModelRc::from(ui.cards_model("search", &cards, 96)));
-                    },
+                    Ui::present_search_catalog,
                 );
                 self.show_track_list(&cache_key, "Search", page_gen, move |api| async move {
                     api.search_tracks(&query).await
@@ -6964,7 +7035,7 @@ impl Ui {
                         });
                     }
                     if is_album {
-                        ui.load_album_extras(&artist.id, &detail.card, page_gen);
+                        ui.load_album_extras(&artist.id, page_gen);
                     }
                 }
                 app.set_page_year(detail.year.into());
@@ -7054,7 +7125,19 @@ impl Ui {
         }
     }
 
+    fn present_search_catalog(self: &Rc<Self>, mut cards: Vec<Card>) {
+        if let Some(saved) = self.saved() {
+            cards = saved.cards(&cards);
+        }
+        self.prioritize_search_results(&mut cards);
+        self.app()
+            .set_search_cards(ModelRc::from(self.cards_model("search", &cards, 96)));
+    }
+
     fn present_shelf(self: &Rc<Self>, shelf: Shelf, mut cards: Vec<Card>) {
+        if let Some(saved) = self.saved() {
+            cards = saved.cards(&cards);
+        }
         self.prioritize_search_results(&mut cards);
         let model = ModelRc::new(VecModel::from(self.rows_for(&cards)));
         let app = self.app();
@@ -7263,28 +7346,35 @@ impl Ui {
         });
     }
 
-    fn load_artist_releases(self: &Rc<Self>, id: &str, page_gen: u64) {
-        for singles in [false, true] {
-            let id = id.to_string();
-            let group = if singles { "singles" } else { "albums" };
-            self.load_catalog(
-                format!("artist-{group}:{id}"),
-                page_gen,
-                move |api| async move { api.artist_releases(&id, singles).await },
-                move |ui, cards: Vec<Card>| {
-                    let model = ModelRc::new(VecModel::from(ui.rows_for(&cards)));
-                    if singles {
-                        ui.app().set_artist_singles(model);
-                    } else {
-                        ui.app().set_artist_albums(model);
-                    }
-                },
-            );
+    fn present_artist_releases(&self, singles: bool, mut cards: Vec<Card>) {
+        if let Some(saved) = self.saved() {
+            cards = saved.cards(&cards);
+        }
+        if let Some(album) = self.page_card().filter(|c| c.kind == "album") {
+            let title = album.title.to_lowercase();
+            cards.retain(|c| c.id != album.id && c.title.to_lowercase() != title);
+        }
+        let model = ModelRc::new(VecModel::from(self.rows_for(&cards)));
+        if singles {
+            self.app().set_artist_singles(model);
+        } else {
+            self.app().set_artist_albums(model);
         }
     }
 
+    fn load_artist_releases(self: &Rc<Self>, id: &str, page_gen: u64, singles: bool) {
+        let id = id.to_string();
+        let group = if singles { "singles" } else { "albums" };
+        self.load_catalog(
+            format!("artist-{group}:{id}"),
+            page_gen,
+            move |api| async move { api.artist_releases(&id, singles).await },
+            move |ui, cards| ui.present_artist_releases(singles, cards),
+        );
+    }
+
     /// "More albums by" and related artists under an album's track list. Asked once per page.
-    fn load_album_extras(self: &Rc<Self>, artist_id: &str, album: &Card, page_gen: u64) {
+    fn load_album_extras(self: &Rc<Self>, artist_id: &str, page_gen: u64) {
         {
             let mut st = self.state.borrow_mut();
             let key = (page_gen, artist_id.to_string());
@@ -7293,30 +7383,15 @@ impl Ui {
             }
             st.extras_for = key;
         }
-        let (id, album_id, album_title) = (
-            artist_id.to_string(),
-            album.id.clone(),
-            album.title.to_lowercase(),
-        );
-        self.load_catalog(
-            format!("artist-albums:{id}"),
-            page_gen,
-            {
-                let id = id.clone();
-                move |api| async move { api.artist_releases(&id, false).await }
-            },
-            move |ui, cards: Vec<Card>| {
-                // Other editions of this album carry the same title.
-                let keep: Vec<Card> = cards
-                    .into_iter()
-                    .filter(|c| c.id != album_id && c.title.to_lowercase() != album_title)
-                    .collect();
-                let rows = ui.rows_for(&keep);
-                ui.app()
-                    .set_artist_albums(ModelRc::new(VecModel::from(rows)));
-            },
-        );
-        self.load_related_artists(&id, page_gen);
+        self.load_artist_releases(artist_id, page_gen, false);
+        self.load_related_artists(artist_id, page_gen);
+    }
+
+    fn present_related_artists(self: &Rc<Self>, mut cards: Vec<Card>) {
+        if let Some(saved) = self.saved() {
+            cards = saved.cards(&cards);
+        }
+        self.app().set_related_artists(ModelRc::new(VecModel::from(self.rows_for(&cards))));
     }
 
     fn load_related_artists(self: &Rc<Self>, artist_id: &str, page_gen: u64) {
@@ -7325,10 +7400,7 @@ impl Ui {
             format!("artist-similar:{id}"),
             page_gen,
             move |api| async move { api.similar_artists(&id).await },
-            |ui, cards: Vec<Card>| {
-                ui.app()
-                    .set_related_artists(ModelRc::new(VecModel::from(ui.rows_for(&cards))));
-            },
+            Ui::present_related_artists,
         );
     }
 
@@ -7458,6 +7530,11 @@ impl Ui {
             row.image = app.get_page_cover();
         }
         app.set_menu_sub("".into());
+        app.set_menu_downloaded(
+            self.ctx
+                .meta
+                .has_download(&pin_key(&card.kind, &card.id), None),
+        );
         app.set_menu_kind(row.kind.clone());
         app.set_menu_card(row);
         app.set_menu_can_favorite(can_favorite(&card));
@@ -7492,6 +7569,10 @@ impl Ui {
             };
             if action == "add-to-playlist" && !arg.is_empty() {
                 self.add_to_playlist(arg, vec![track.id], track.title);
+            } else if action == "download" {
+                self.download_tracks(std::slice::from_ref(&track), None, &track.title);
+            } else if action == "remove-download" {
+                self.remove_downloads(std::slice::from_ref(&track), None, &track.title);
             }
             return;
         }
@@ -7578,39 +7659,51 @@ impl Ui {
                 });
             }
             "play" if card.kind == "video" => self.play_video_card(&app.get_menu_card()),
-            "play" | "play-next" | "add-to-playlist" => {
-                let (action, arg) = (action.to_string(), arg.to_string());
-                // The page already holds the tracks of the card it shows.
-                let on_page = self
-                    .page_card()
-                    .is_some_and(|page| page.kind == card.kind && page.id == card.id);
-                let loaded = on_page
-                    .then(|| {
-                        self.state
-                            .borrow()
-                            .ordered_page_tracks()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|t| !t.is_empty());
-                if let Some(tracks) = loaded {
-                    self.card_tracks_action(&action, &arg, &card, tracks);
-                    return;
-                }
-                self.spawn(move |ctx| async move {
-                    let Some(api) = ctx.api() else { return };
-                    match api.tracks_of(&card.kind, &card.id).await {
-                        Ok(tracks) => {
-                            on_ui(move |ui| ui.card_tracks_action(&action, &arg, &card, tracks))
-                        }
-                        Err(e) => {
-                            tracing::error!("Could not load the tracks of {}: {e}", card.title)
-                        }
-                    }
-                });
+            "remove-download" => {
+                self.remove_downloads(&[], Some(&pin_key(&card.kind, &card.id)), &card.title)
+            }
+            "play" | "play-next" | "add-to-playlist" | "download" => {
+                self.load_card_action(action, arg, card);
             }
             _ => {}
         }
+    }
+
+    fn load_card_action(self: &Rc<Self>, action: &str, arg: &str, card: Card) {
+        let (action, arg) = (action.to_string(), arg.to_string());
+        // The page already holds the tracks of the card it shows.
+        let on_page = self
+            .page_card()
+            .is_some_and(|page| page.kind == card.kind && page.id == card.id);
+        let loaded = (on_page && storage::page_has_all_tracks(&action, self.ctx.downloaded_only()))
+            .then(|| {
+                self.state
+                    .borrow()
+                    .ordered_page_tracks()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .filter(|t| !t.is_empty());
+        if let Some(tracks) = loaded {
+            self.card_tracks_action(&action, &arg, &card, tracks);
+            return;
+        }
+        if matches!(action.as_str(), "play" | "play-next")
+            && let Some(saved) = self.saved()
+        {
+            let tracks = saved.card_tracks(&self.ctx.meta, &card);
+            self.card_tracks_action(&action, &arg, &card, tracks);
+            return;
+        }
+        self.spawn(move |ctx| async move {
+            let Some(api) = ctx.api() else { return };
+            match api.tracks_of(&card.kind, &card.id).await {
+                Ok(tracks) => on_ui(move |ui| ui.card_tracks_action(&action, &arg, &card, tracks)),
+                Err(e) => {
+                    tracing::error!("Could not load the tracks of {}: {e}", card.title)
+                }
+            }
+        });
     }
 
     /// Play, queue or add to a playlist the tracks behind a card.
@@ -7619,8 +7712,12 @@ impl Ui {
         action: &str,
         arg: &str,
         card: &Card,
-        tracks: Vec<TrackItem>,
+        mut tracks: Vec<TrackItem>,
     ) {
+        if matches!(action, "play" | "play-next") && self.ctx.downloaded_only() {
+            let saved = self.ctx.audio.saved_tracks();
+            tracks.retain(|track| saved.contains(&track.id));
+        }
         if tracks.is_empty() {
             return;
         }
@@ -7647,6 +7744,9 @@ impl Ui {
                 for track in tracks.into_iter().rev() {
                     self.queue_next(track);
                 }
+            }
+            "download" => {
+                self.download_tracks(&tracks, Some(&pin_key(&card.kind, &card.id)), &card.title)
             }
             "add-to-playlist" if !arg.is_empty() => {
                 self.add_to_playlist(
@@ -8016,7 +8116,14 @@ impl Ui {
                 }
             }
             "tracks" => {
-                let favs = self.state.borrow().favorites.clone();
+                let mut favs = self.state.borrow().favorites.clone();
+                if self.ctx.downloaded_only() {
+                    let saved = self.ctx.audio.saved_tracks();
+                    favs.retain(|track| saved.contains(&track.id));
+                    if favs.is_empty() {
+                        return;
+                    }
+                }
                 self.state.borrow_mut().playing_card = Some(("tracks".into(), row.id.to_string()));
                 self.play_queue(favs, 0, "My Tracks", Some(false), Some(Page::Tracks));
             }
@@ -8032,33 +8139,7 @@ impl Ui {
                     self.toggle_play();
                     return;
                 }
-                let on_page = self
-                    .page_card()
-                    .is_some_and(|page| page.kind == card.kind && page.id == card.id);
-                let loaded = on_page
-                    .then(|| {
-                        self.state
-                            .borrow()
-                            .ordered_page_tracks()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|t| !t.is_empty());
-                if let Some(tracks) = loaded {
-                    self.card_tracks_action("play", "", &card, tracks);
-                    return;
-                }
-                self.spawn(move |ctx| async move {
-                    let Some(api) = ctx.api() else { return };
-                    match api.tracks_of(&card.kind, &card.id).await {
-                        Ok(tracks) => {
-                            on_ui(move |ui| ui.card_tracks_action("play", "", &card, tracks))
-                        }
-                        Err(e) => {
-                            tracing::error!("Could not load the tracks of {}: {e}", card.title)
-                        }
-                    }
-                });
+                self.load_card_action("play", "", card);
             }
         }
     }
@@ -8434,6 +8515,7 @@ impl Ui {
         }
         self.state.borrow_mut().menu_track = Some(track);
         app.set_menu_sub("".into());
+        app.set_menu_downloaded(self.ctx.meta.has_download("", Some(id)));
         app.set_menu_kind("track".into());
         let cover_url = row.cover_url.clone();
         app.set_menu_track(row);
@@ -9200,6 +9282,8 @@ impl Ui {
             if result.is_ok() {
                 let _ = ctx.meta.upsert_track(&track);
                 let _ = ctx.meta.record_play(&track.id);
+                let (player_ctx, id) = (ctx.clone(), track.id.clone());
+                let _ = tokio::task::spawn_blocking(move || player_ctx.keep_played(&id)).await;
             }
             on_ui(move |ui| {
                 if ui.ctx.play_gen.load(Ordering::SeqCst) != generation {
@@ -9542,6 +9626,7 @@ impl Ui {
         }
         let app = self.app();
         self.dsp_flush();
+        self.watch_drives();
         if !app.get_has_track() || self.state.borrow().loading_track {
             return;
         }
@@ -9565,6 +9650,17 @@ impl Ui {
         };
         if check_output && player.sync_output() {
             self.present_signal();
+        }
+        if check_output {
+            let next = self.following(true).and_then(|p| {
+                let st = self.state.borrow();
+                st.order
+                    .get(p)
+                    .and_then(|i| st.queue.get(*i))
+                    .map(|t| t.id.clone())
+            });
+            let keep: Vec<String> = player.current_id().into_iter().chain(next).collect();
+            self.ctx.audio.sweep_temp(&keep);
         }
         if check_output {
             let bitrate = player.format_info().map_or(0, |f| f.bitrate_kbps);
@@ -9688,6 +9784,9 @@ impl Ui {
             });
             if let Some(track) = self.current_track() {
                 let _ = self.ctx.meta.record_play(&track.id);
+                self.spawn(move |ctx| async move {
+                    let _ = tokio::task::spawn_blocking(move || ctx.keep_played(&track.id)).await;
+                });
             }
             self.persist_cursor();
         }
@@ -9719,7 +9818,7 @@ impl Ui {
         // Full fetch, no debug UI: progressive `.tmp` enqueue would end the next
         // track early the same way, and chunk callbacks would stack on the panel.
         self.spawn(|ctx| async move {
-            match ctx.resolve_audio_for(&track.id, false).await {
+            match ctx.resolve_audio_for(&track.id, AudioRequest::Prefetch).await {
                 Ok(path) if ctx.play_gen.load(Ordering::SeqCst) == generation => {
                     let loudness = ctx.loudness(&track.id).await;
                     let revision_guard = ctx.next_revision.lock().unwrap();
@@ -9739,6 +9838,10 @@ impl Ui {
                     });
                     drop(revision_guard);
                     let _ = ctx.meta.upsert_track(&track);
+                    // It took over before it could be queued: that was a play.
+                    if ctx.player.current_id().as_deref() == Some(track.id.as_str()) {
+                        ctx.keep_played(&track.id);
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!("prefetch failed: {e}"),
@@ -9937,6 +10040,13 @@ impl Ui {
                 app.set_np_similar_status("Couldn’t load similar tracks".into());
                 return;
             }
+        };
+        let (radios, tracks) = if let Some(saved) = self.saved() {
+            let mut tracks = tracks;
+            saved.retain_tracks(&mut tracks);
+            (saved.cards(&radios), tracks)
+        } else {
+            (radios, tracks)
         };
         let status = if radios.is_empty() && tracks.is_empty() {
             "No similar tracks"

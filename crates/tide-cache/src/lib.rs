@@ -1,7 +1,7 @@
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tide_api::TrackItem;
@@ -117,15 +117,14 @@ fn write_playable_concat(
     from: usize,
     url_count: usize,
 ) -> Result<usize, std::io::Error> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(dest)?;
+    let mut file = tide_vault::Writer::create(dest)?;
     let mut n = 0usize;
-    let mut write_idx = |file: &mut std::fs::File, i: usize| -> std::io::Result<bool> {
+    let mut write_idx = |file: &mut tide_vault::Writer, i: usize| -> std::io::Result<bool> {
         let path = part_file(parts_dir, i);
         if !path.exists() {
             return Ok(false);
         }
-        file.write_all(&std::fs::read(path)?)?;
+        file.push(&tide_vault::read(&path)?)?;
         n += 1;
         Ok(true)
     };
@@ -141,7 +140,7 @@ fn write_playable_concat(
             break;
         }
     }
-    file.flush()?;
+    file.finish()?;
     Ok(n)
 }
 
@@ -161,19 +160,163 @@ fn contiguous_through(have: &[bool], from: usize) -> usize {
 /// reader never sees a half-written `.audio`.
 fn finalize_concat(parts_dir: &Path, dest: &Path, url_count: usize) -> std::io::Result<()> {
     let staged = dest.with_extension("audio.new");
+    if !available(&staged) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
     write_playable_concat(parts_dir, &staged, 1, url_count)?;
+    std::fs::File::open(&staged)?.sync_all()?;
+    if !available(dest) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
     std::fs::rename(&staged, dest)
 }
 
 fn append_part(tmp: &Path, part: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().append(true).open(tmp)?;
-    file.write_all(&std::fs::read(part)?)?;
-    Ok(())
+    let mut file = tide_vault::Writer::append_to(tmp)?;
+    file.push(&tide_vault::read(part)?)?;
+    file.finish()
+}
+
+/// One saved file, as remembered for its location.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedFile {
+    pub track: String,
+    pub quality: String,
+    pub bytes: u64,
+}
+
+/// A place audio is kept, in the listener's order of preference.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Location {
+    /// The folder or drive that was chosen. It being absent means unplugged.
+    pub root: PathBuf,
+    /// Where the files go, inside `root`.
+    pub dir: PathBuf,
+    pub max_bytes: u64,
+    /// Off: nothing new is saved here; what is already there still plays.
+    pub enabled: bool,
+}
+
+impl Location {
+    pub fn connected(&self) -> bool {
+        is_connected(&self.root)
+    }
+
+    /// Bytes of saved audio here.
+    pub fn used(&self) -> u64 {
+        audio_files(&self.dir).map(|(_, _, m)| m.len()).sum()
+    }
+}
+
+/// Whether the drive holding `root` is there. An unmounted volume can leave a
+/// plain folder behind under `/Volumes`, which is on the internal disk: that
+/// must not count, or "external only" would fill the internal one.
+pub fn is_connected(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(under) = root.strip_prefix("/Volumes")
+        && let Some(volume) = under.components().next()
+    {
+        use std::os::unix::fs::MetadataExt;
+        let volume = Path::new("/Volumes").join(volume);
+        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        return dev(&volume) != dev(Path::new("/Volumes"));
+    }
+    true
+}
+
+/// Space left alone on a drive, so a download never fills it to the last byte.
+const FREE_RESERVE: u64 = 512 * 1024 * 1024;
+
+/// How much music a location may hold: its limit, or less on a fuller drive.
+fn room(max_bytes: u64, used: u64, free: u64) -> u64 {
+    max_bytes.min(used.saturating_add(free).saturating_sub(FREE_RESERVE))
+}
+
+/// Bytes free on the drive holding `path`.
+#[cfg(unix)]
+// The field widths differ between platforms.
+#[allow(clippy::unnecessary_cast)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a C string and `stat` is read only after it was written.
+    unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let stat = stat.assume_init();
+        Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    }
+}
+
+#[cfg(not(unix))]
+pub fn free_bytes(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether a file, or everything in a parts folder, was made on this computer.
+/// A shared card may hold another's, which is not ours to delete.
+fn ours(path: &Path) -> bool {
+    if path.is_symlink() {
+        return false;
+    }
+    if !path.is_dir() {
+        return tide_vault::is_readable(path);
+    }
+    std::fs::read_dir(path).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|e| {
+                e.file_type().is_ok_and(|kind| kind.is_file()) && tide_vault::is_readable(&e.path())
+            })
+        })
+    })
+}
+
+fn vacant(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn available(path: &Path) -> bool {
+    vacant(path) || ours(path)
+}
+
+/// Write one segment so that it appears only once it is whole: a later run
+/// counts every segment file it finds as downloaded.
+fn write_segment(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let staged = path.with_extension("new");
+    let mut writer = tide_vault::Writer::create(&staged)?;
+    writer.push(bytes)?;
+    writer.finish_synced()?;
+    std::fs::rename(staged, path)
+}
+
+/// `<track id>_<QUALITY>.audio`
+fn file_name(track_id: &str, quality: &str) -> String {
+    format!("{track_id}_{}.audio", quality.replace([' ', '/'], "_"))
+}
+
+fn audio_files(dir: &Path) -> impl Iterator<Item = (PathBuf, String, std::fs::Metadata)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let track = AudioCache::track_id_of(&path)?;
+            let meta = entry.metadata().ok()?;
+            (meta.is_file() && meta.len() > 0).then_some((path, track, meta))
+        })
 }
 
 #[derive(Default)]
 struct LiveDownload {
+    /// The folder this download writes into, fixed while it runs.
+    dir: std::sync::Mutex<Option<PathBuf>>,
     requested_ms: AtomicU64,
     duration_ms: AtomicU64,
     url_count: AtomicUsize,
@@ -229,7 +372,7 @@ async fn download_indices(
     }
     while let Some(joined) = set.join_next().await {
         let (i, bytes) = joined.map_err(|e| std::io::Error::other(e.to_string()))??;
-        std::fs::write(part_file(parts_dir, i), &bytes)?;
+        write_segment(&part_file(parts_dir, i), &bytes)?;
         *total_bytes += bytes.len() as u64;
         if let Some(slot) = have.get_mut(i) {
             *slot = true;
@@ -366,6 +509,31 @@ impl MetadataCache {
                 misses INTEGER NOT NULL DEFAULT 0
             );
 
+            -- Tracks the listener asked to keep.
+            CREATE TABLE IF NOT EXISTS downloads (
+                track_id TEXT PRIMARY KEY REFERENCES tracks(id),
+                added_at INTEGER NOT NULL
+            );
+
+            -- Empty source means an individual save. Older saves have no recorded source.
+            CREATE TABLE IF NOT EXISTS download_sources (
+                track_id TEXT NOT NULL REFERENCES downloads(track_id),
+                source TEXT NOT NULL,
+                PRIMARY KEY (track_id, source)
+            );
+            INSERT INTO download_sources (track_id, source)
+                SELECT track_id, '' FROM downloads d WHERE NOT EXISTS
+                (SELECT 1 FROM download_sources s WHERE s.track_id = d.track_id);
+
+            -- What each storage location held when it was last seen.
+            CREATE TABLE IF NOT EXISTS saved_files (
+                location TEXT NOT NULL,
+                track_id TEXT NOT NULL,
+                quality TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                PRIMARY KEY (location, track_id, quality)
+            );
+
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -441,6 +609,142 @@ impl MetadataCache {
             [],
         )?;
         Ok(())
+    }
+
+    /// Mark tracks (and the album or playlist they came from) as downloads.
+    pub fn add_downloads(
+        &self,
+        tracks: &[TrackItem],
+        card: Option<&str>,
+    ) -> Result<(), CacheError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for track in tracks {
+            Self::upsert_track_conn(&tx, track, now)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO downloads (track_id, added_at) VALUES (?1, ?2)",
+                params![track.id, now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO download_sources (track_id, source) VALUES (?1, ?2)",
+                params![track.id, card.unwrap_or_default()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return only tracks that no other download still needs.
+    pub fn remove_downloads(
+        &self,
+        tracks: &[String],
+        card: Option<&str>,
+    ) -> Result<Vec<String>, CacheError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(card) = card {
+            tx.execute("DELETE FROM download_sources WHERE source = ?1", [card])?;
+        } else {
+            for id in tracks {
+                tx.execute(
+                    "DELETE FROM download_sources WHERE track_id = ?1 AND source = ''",
+                    [id],
+                )?;
+            }
+        }
+        let removed = tx
+            .prepare(
+                "DELETE FROM downloads WHERE NOT EXISTS
+             (SELECT 1 FROM download_sources s WHERE s.track_id = downloads.track_id)
+             RETURNING track_id",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Downloaded tracks in the order they were asked for.
+    pub fn downloads(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn
+            .prepare("SELECT track_id FROM downloads ORDER BY added_at, rowid")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            });
+        rows.unwrap_or_default()
+    }
+
+    pub fn download_ids(&self) -> std::collections::HashSet<String> {
+        self.downloads().into_iter().collect()
+    }
+
+    pub fn has_download(&self, source: &str, track: Option<&str>) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_sources WHERE source = ?1
+             AND (?2 IS NULL OR track_id = ?2))",
+                params![source, track],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn download_sources(&self) -> Vec<(String, String)> {
+        let conn = self.conn.lock().unwrap();
+        conn.prepare("SELECT source, track_id FROM download_sources ORDER BY rowid")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Forget what a location held and remember what it holds now.
+    pub fn replace_saved_files(&self, dir: &str, files: &[SavedFile]) -> Result<(), CacheError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM saved_files WHERE location = ?1", params![dir])?;
+        for file in files {
+            tx.execute(
+                "INSERT OR REPLACE INTO saved_files (location, track_id, quality, bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![dir, file.track, file.quality, file.bytes as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ids of the tracks remembered in any of these locations.
+    pub fn tracks_saved_in(&self, dirs: &[String]) -> std::collections::HashSet<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut tracks = std::collections::HashSet::new();
+        let Ok(mut stmt) = conn.prepare("SELECT track_id FROM saved_files WHERE location = ?1")
+        else {
+            return tracks;
+        };
+        for dir in dirs {
+            if let Ok(rows) = stmt.query_map(params![dir], |r| r.get::<_, String>(0)) {
+                tracks.extend(rows.flatten());
+            }
+        }
+        tracks
+    }
+
+    pub fn forget_saved_files(&self, dir: &str) {
+        let _ = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM saved_files WHERE location = ?1", params![dir]);
     }
 
     pub fn upsert_track(&self, track: &TrackItem) -> Result<(), CacheError> {
@@ -908,8 +1212,13 @@ impl MetadataCache {
 }
 
 pub struct AudioCache {
-    base_dir: PathBuf,
-    max_bytes: std::sync::atomic::AtomicU64,
+    saved_changed: Arc<AtomicBool>,
+    locations: std::sync::RwLock<Vec<Location>>,
+    /// Holds what is playing when no location may be written; emptied as
+    /// tracks end.
+    temp_dir: PathBuf,
+    /// Tracks whose next download must not be kept (see `set_temporary`).
+    temporary: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Track/quality keys with a progressive download still appending their `.tmp`.
     live_partials: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     live: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<LiveDownload>>>>,
@@ -921,24 +1230,293 @@ fn partial_key(track_id: &str, quality: &str) -> String {
 
 impl AudioCache {
     pub fn new() -> Result<Self, CacheError> {
-        let base_dir = default_audio_cache_dir()?;
-        std::fs::create_dir_all(&base_dir)?;
-        Ok(Self {
-            base_dir,
-            max_bytes: (20u64 * 1024 * 1024 * 1024).into(), // 20 GB default
-            live_partials: Default::default(),
-            live: Default::default(),
-        })
+        let dir = default_audio_cache_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let root = dirs::cache_dir().ok_or(CacheError::NoDir)?;
+        let temp_dir = dir.with_file_name("stream");
+        let cache = Self::with_temp(temp_dir);
+        cache.set_locations(vec![Location {
+            root,
+            dir,
+            max_bytes: 20 * 1024 * 1024 * 1024,
+            enabled: true,
+        }]);
+        Ok(cache)
     }
 
     pub fn with_dir(dir: PathBuf, max_bytes: u64) -> Result<Self, CacheError> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self {
-            base_dir: dir,
-            max_bytes: max_bytes.into(),
+        let cache = Self::with_temp(dir.with_extension("stream"));
+        cache.set_locations(vec![Location {
+            root: dir.clone(),
+            dir,
+            max_bytes,
+            enabled: true,
+        }]);
+        Ok(cache)
+    }
+
+    fn with_temp(temp_dir: PathBuf) -> Self {
+        Self {
+            saved_changed: Default::default(),
+            locations: Default::default(),
+            temp_dir,
+            temporary: Default::default(),
             live_partials: Default::default(),
             live: Default::default(),
-        })
+        }
+    }
+
+    /// Coalesce completed writes between UI ticks, including background playback fills.
+    pub fn take_saved_change(&self) -> bool {
+        self.saved_changed.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn set_locations(&self, locations: Vec<Location>) {
+        *self.locations.write().unwrap() = locations;
+    }
+
+    pub fn locations(&self) -> Vec<Location> {
+        self.locations.read().unwrap().clone()
+    }
+
+    /// Where the next download goes: the first location that is switched on
+    /// and connected. `None` means nothing may be kept right now.
+    pub fn save_location(&self) -> Option<Location> {
+        self.locations
+            .read()
+            .unwrap()
+            .iter()
+            .find(|l| l.enabled && l.connected())
+            .cloned()
+    }
+
+    /// Fetch this track into the temporary folder instead of a location: it is
+    /// kept on a drive that is away, and has not been played yet.
+    pub fn set_temporary(&self, track_id: &str, on: bool) {
+        let mut temporary = self.temporary.lock().unwrap();
+        if on {
+            temporary.insert(track_id.to_string());
+        } else {
+            temporary.remove(track_id);
+        }
+    }
+
+    fn write_dir(&self) -> PathBuf {
+        self.save_location()
+            .map_or_else(|| self.temp_dir.clone(), |l| l.dir)
+    }
+
+    /// Every folder that can be read right now, in order of preference.
+    fn read_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .locations
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|l| l.connected())
+            .map(|l| l.dir.clone())
+            .collect();
+        dirs.push(self.temp_dir.clone());
+        dirs
+    }
+
+    fn live_dir(&self, track_id: &str, quality: &str) -> Option<PathBuf> {
+        let live = self
+            .live
+            .lock()
+            .unwrap()
+            .get(&partial_key(track_id, quality))
+            .cloned()?;
+        live.dir.lock().unwrap().clone()
+    }
+
+    /// The folder a file of this track is in, or would be written to.
+    fn dir_of(&self, track_id: &str, quality: &str) -> PathBuf {
+        let name = file_name(track_id, quality);
+        self.read_dirs()
+            .into_iter()
+            .find(|dir| {
+                let path = dir.join(&name);
+                path.is_file() && tide_vault::is_readable(&path)
+            })
+            .or_else(|| self.live_dir(track_id, quality))
+            .unwrap_or_else(|| self.write_dir())
+    }
+
+    /// A finished copy of the track in any quality, best first.
+    pub fn get_any_quality(&self, track_id: &str) -> Option<PathBuf> {
+        ["MAX", "HIGH", "LOW"]
+            .iter()
+            .find_map(|quality| self.get_cached(track_id, quality))
+    }
+
+    /// Ids of the tracks that can be played without the network right now.
+    pub fn saved_tracks(&self) -> std::collections::HashSet<String> {
+        let mut dirs = self.read_dirs();
+        dirs.pop(); // the temporary folder is not "saved"
+        dirs.iter()
+            .flat_map(|dir| audio_files(dir))
+            .filter(|(path, _, _)| tide_vault::is_readable(path))
+            .map(|(_, track, _)| track)
+            .collect()
+    }
+
+    /// What each connected location holds that this computer can play.
+    pub fn scan(&self) -> Vec<(PathBuf, Vec<SavedFile>)> {
+        self.locations()
+            .into_iter()
+            .filter(Location::connected)
+            // A folder that cannot be listed is not an empty one.
+            .filter(|location| !location.dir.exists() || std::fs::read_dir(&location.dir).is_ok())
+            .map(|location| {
+                let files = audio_files(&location.dir)
+                    .filter(|(path, _, _)| tide_vault::is_readable(path))
+                    .filter_map(|(path, track, meta)| {
+                        let (_, quality) = path.file_stem()?.to_str()?.rsplit_once('_')?;
+                        Some(SavedFile {
+                            track,
+                            quality: quality.to_string(),
+                            bytes: meta.len(),
+                        })
+                    })
+                    .collect();
+                (location, files)
+            })
+            // Pulled out while it was being read: the list is not to be trusted.
+            .filter(|(location, _): &(Location, Vec<SavedFile>)| location.connected())
+            .map(|(location, files)| (location.dir, files))
+            .collect()
+    }
+
+    /// Keep a track that was streamed to the temporary folder, now that it has
+    /// been played. `false` when there is nothing to copy or nowhere to put it.
+    pub fn promote(&self, track_id: &str) -> std::io::Result<bool> {
+        let Some(location) = self.save_location() else {
+            return Ok(false);
+        };
+        if self.saved_tracks().contains(track_id) {
+            return Ok(false);
+        }
+        let Some(temp) = self
+            .get_any_quality(track_id)
+            .filter(|path| path.starts_with(&self.temp_dir))
+        else {
+            return Ok(false);
+        };
+        let Some(name) = temp.file_name() else {
+            return Ok(false);
+        };
+        std::fs::create_dir_all(&location.dir)?;
+        let dest = location.dir.join(name);
+        let staged = dest.with_extension("new");
+        if !vacant(&dest) || !available(&staged) {
+            return Ok(false);
+        }
+        // Copied, not moved: the player may still reopen the temporary file.
+        std::fs::copy(&temp, &staged)?;
+        std::fs::File::open(&staged)?.sync_all()?;
+        std::fs::rename(&staged, &dest)?;
+        self.saved_changed.store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Delete a track's saved audio from every connected location.
+    pub fn remove(&self, track_id: &str) {
+        for dir in self.read_dirs() {
+            for (path, track, _) in audio_files(&dir) {
+                if track == track_id
+                    && ours(&path)
+                    && let Err(e) = std::fs::remove_file(&path)
+                {
+                    tracing::warn!("could not delete {}: {e}", path.display());
+                }
+            }
+        }
+    }
+
+    /// Delete temporary files of tracks other than `keep`.
+    pub fn sweep_temp(&self, keep: &[String]) {
+        for entry in std::fs::read_dir(&self.temp_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let Some(track) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.split_once('_'))
+                .map(|(track, _)| track.to_string())
+            else {
+                continue;
+            };
+            let downloading = self
+                .live_partials
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.split_once('\0').is_some_and(|(id, _)| id == track));
+            if keep.contains(&track) || downloading || !ours(&path) {
+                continue;
+            }
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+        }
+    }
+
+    /// Delete what unfinished downloads of an earlier run left behind. Call
+    /// before anything is downloading.
+    pub fn remove_stale_partials(&self) {
+        for dir in self.read_dirs() {
+            Self::clean_partials(&dir);
+        }
+    }
+
+    fn clean_partials(dir: &Path) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !ours(&path) {
+                continue;
+            }
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("parts") => {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+                Some("tmp" | "new" | "sealing") => {
+                    let _ = std::fs::remove_file(path);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Encrypt the audio an earlier version stored in the clear in `old` and
+    /// move it into `dir`. Returns how many files were converted.
+    pub fn adopt_plain_files(old: &Path, dir: &Path) -> usize {
+        let mut adopted = 0;
+        for (path, _, _) in audio_files(old) {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let dest = dir.join(name);
+            if !ours(&path) || !available(&path.with_extension("sealing")) || !vacant(&dest) {
+                continue;
+            }
+            let moved = tide_vault::seal_in_place(&path)
+                .and_then(|()| std::fs::create_dir_all(dir))
+                .and_then(|()| std::fs::rename(&path, dest));
+            match moved {
+                Ok(()) => adopted += 1,
+                Err(e) => tracing::warn!("could not encrypt {}: {e}", path.display()),
+            }
+        }
+        // Unfinished downloads there are plain too.
+        Self::clean_partials(old);
+        adopted
     }
 
     pub fn mark_partial_live(&self, track_id: &str, quality: &str) {
@@ -1021,14 +1599,13 @@ impl AudioCache {
     }
 
     pub fn file_path(&self, track_id: &str, quality: &str) -> PathBuf {
-        let safe_quality = quality.replace([' ', '/'], "_");
-        self.base_dir
-            .join(format!("{}_{}.audio", track_id, safe_quality))
+        self.dir_of(track_id, quality)
+            .join(file_name(track_id, quality))
     }
 
     pub fn get_cached(&self, track_id: &str, quality: &str) -> Option<PathBuf> {
         let path = self.file_path(track_id, quality);
-        if path.exists() && path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        if path.metadata().is_ok_and(|m| m.len() > 0) && tide_vault::is_readable(&path) {
             // Touch access time
             let _ = std::fs::File::open(&path);
             Some(path)
@@ -1039,7 +1616,10 @@ impl AudioCache {
 
     /// Growing cache file while a playback download is still appending segments.
     pub fn partial_path(&self, track_id: &str, quality: &str) -> PathBuf {
-        self.file_path(track_id, quality).with_extension("tmp")
+        self.live_dir(track_id, quality)
+            .unwrap_or_else(|| self.dir_of(track_id, quality))
+            .join(file_name(track_id, quality))
+            .with_extension("tmp")
     }
 
     /// Cached audio, or a live progressive `.tmp` that a download is still filling.
@@ -1049,7 +1629,7 @@ impl AudioCache {
             return Some(path);
         }
         let tmp = self.partial_path(track_id, quality);
-        if !tmp.exists() {
+        if !tmp.is_file() || !ours(&tmp) {
             return None;
         }
         if self.is_partial_live(track_id, quality)
@@ -1089,6 +1669,39 @@ impl AudioCache {
         stream_for_playback: bool,
         on_chunk: std::sync::Arc<dyn Fn(usize, u8, u64) + Send + Sync>,
     ) -> Result<PathBuf, CacheError> {
+        let first = self
+            .fetch_into(
+                track_id,
+                quality,
+                urls,
+                stream_for_playback,
+                on_chunk.clone(),
+            )
+            .await;
+        // A full or failing drive must not stop the music.
+        if !matches!(first, Err(CacheError::Io(_)))
+            || self.live_dir(track_id, quality).as_ref() == Some(&self.temp_dir)
+        {
+            return first;
+        }
+        tracing::warn!(track_id, "could not save, streaming from a temporary file");
+        let was = self.temporary.lock().unwrap().contains(track_id);
+        self.set_temporary(track_id, true);
+        let second = self
+            .fetch_into(track_id, quality, urls, stream_for_playback, on_chunk)
+            .await;
+        self.set_temporary(track_id, was);
+        second
+    }
+
+    async fn fetch_into(
+        &self,
+        track_id: &str,
+        quality: &str,
+        urls: &[String],
+        stream_for_playback: bool,
+        on_chunk: std::sync::Arc<dyn Fn(usize, u8, u64) + Send + Sync>,
+    ) -> Result<PathBuf, CacheError> {
         if let Some(cached) = self.get_cached(track_id, quality) {
             tracing::info!(track_id = %track_id, %quality, "Audio cache HIT: streaming offline from disk");
             return Ok(cached);
@@ -1108,15 +1721,41 @@ impl AudioCache {
 
         let start = std::time::Instant::now();
         let num_segments = urls.len();
-        let dest = self.file_path(track_id, quality);
+        // A download that is still running keeps its folder; a new one goes
+        // where the locations say now.
+        let live = self.live_for(track_id, quality);
+        let dir = {
+            let mut dir = live.dir.lock().unwrap();
+            match dir.clone() {
+                Some(current) if self.is_partial_live(track_id, quality) => current,
+                _ => {
+                    let fresh = if self.temporary.lock().unwrap().contains(track_id) {
+                        self.temp_dir.clone()
+                    } else {
+                        self.write_dir()
+                    };
+                    *dir = Some(fresh.clone());
+                    fresh
+                }
+            }
+        };
+        let name = file_name(track_id, quality);
+        let mut dest = dir.join(&name);
         let tmp = dest.with_extension("tmp");
         let parts_dir = dest.with_extension("parts");
+        if !available(&parts_dir) || !available(&tmp) || !available(&tmp.with_extension("tmp.new"))
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        if !available(&dest) || !available(&dest.with_extension("audio.new")) {
+            dest = self.temp_dir.join(name);
+            std::fs::create_dir_all(&self.temp_dir)?;
+        }
         std::fs::create_dir_all(&parts_dir)?;
         if tmp.exists() && !self.is_partial_live(track_id, quality) {
             let _ = std::fs::remove_file(&tmp);
         }
 
-        let live = self.live_for(track_id, quality);
         live.url_count.store(num_segments, Ordering::Relaxed);
         tracing::info!(
             track_id = %track_id,
@@ -1134,13 +1773,14 @@ impl AudioCache {
         for (i, slot) in have.iter_mut().enumerate() {
             if let Ok(meta) = std::fs::metadata(part_file(&parts_dir, i)) {
                 *slot = true;
-                total_bytes += meta.len();
+                total_bytes += meta.len().saturating_sub(tide_vault::HEADER_LEN);
                 hook(i, 2, total_bytes);
             }
         }
 
         if have.iter().all(|h| *h) && num_segments > 0 {
             finalize_concat(&parts_dir, &dest, num_segments)?;
+            self.saved_changed.store(true, Ordering::Relaxed);
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_dir_all(&parts_dir);
             self.drop_live(track_id, quality);
@@ -1212,6 +1852,7 @@ impl AudioCache {
         }
 
         finalize_concat(&parts_dir, &dest, num_segments)?;
+        self.saved_changed.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_dir_all(&parts_dir);
         self.drop_live(track_id, quality);
@@ -1250,6 +1891,7 @@ impl AudioCache {
         let urls = urls.to_vec();
         let track = track_id.to_string();
         let quality_owned = quality.to_string();
+        let saved_changed = self.saved_changed.clone();
         let live_map = self.live.clone();
         let live_partials = self.live_partials.clone();
         let live_key = partial_key(track_id, quality);
@@ -1300,6 +1942,7 @@ impl AudioCache {
                 live_map.lock().unwrap().remove(&live_key);
                 return;
             }
+            saved_changed.store(true, Ordering::Relaxed);
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_dir_all(&parts_dir);
             live_partials.lock().unwrap().remove(&live_key);
@@ -1314,66 +1957,58 @@ impl AudioCache {
         });
     }
 
-    /// Number of cached tracks and their total size in bytes.
+    /// Number of saved tracks and their total size, across connected locations.
     pub fn usage(&self) -> (usize, u64) {
-        std::fs::read_dir(&self.base_dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|e| e.metadata().ok())
-                    .filter(|m| m.is_file())
-                    .fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.len()))
-            })
-            .unwrap_or((0, 0))
+        let mut dirs = self.read_dirs();
+        dirs.pop();
+        dirs.iter()
+            .flat_map(|dir| audio_files(dir))
+            .fold((0, 0), |(n, bytes), (_, _, m)| (n + 1, bytes + m.len()))
     }
 
-    /// Folder that holds the cached audio files.
-    pub fn dir(&self) -> &Path {
-        &self.base_dir
-    }
-
-    /// Delete every cached audio file, keeping the folder itself and the
-    /// `.tmp` / `.parts` of downloads still in flight (deleting those would
-    /// break the track that is playing and fail its background fill).
-    pub fn clear(&self) -> Result<(), CacheError> {
-        std::fs::create_dir_all(&self.base_dir)?;
+    /// Delete saved audio from every connected location, keeping the folders,
+    /// the tracks in `keep` and the files of downloads still in flight
+    /// (deleting those would break the track that is playing).
+    pub fn clear(&self, keep: &std::collections::HashSet<String>) -> Result<(), CacheError> {
         let in_flight: std::collections::HashSet<std::ffi::OsString> = {
             let live = self.live.lock().unwrap();
             let partials = self.live_partials.lock().unwrap();
             live.keys()
                 .chain(partials.iter())
                 .filter_map(|key| key.split_once('\0'))
-                .filter_map(|(track, quality)| {
-                    self.file_path(track, quality)
+                .map(|(track, quality)| {
+                    Path::new(&file_name(track, quality))
                         .file_stem()
-                        .map(|s| s.to_os_string())
+                        .unwrap_or_default()
+                        .to_os_string()
                 })
                 .collect()
         };
-        for entry in std::fs::read_dir(&self.base_dir)?.flatten() {
-            let path = entry.path();
-            if path
-                .file_stem()
-                .is_some_and(|stem| in_flight.contains(stem))
-            {
-                continue;
-            }
-            if path.is_dir() {
-                std::fs::remove_dir_all(path)?;
-            } else if entry.metadata().is_ok_and(|m| m.is_file()) {
-                std::fs::remove_file(path)?;
+        for dir in self.read_dirs() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                // Only TIDE's own files: the folder may be one the user chose.
+                let is_tide = matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("audio" | "tmp" | "parts" | "new" | "sealing")
+                );
+                if !is_tide
+                    || !self::ours(&path)
+                    || path
+                        .file_stem()
+                        .is_some_and(|stem| in_flight.contains(stem))
+                    || Self::track_id_of(&path).is_some_and(|id| keep.contains(&id))
+                {
+                    continue;
+                }
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path)?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
             }
         }
         Ok(())
-    }
-
-    pub fn max_bytes(&self) -> u64 {
-        self.max_bytes.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn set_max_bytes(&self, max_bytes: u64) {
-        self.max_bytes
-            .store(max_bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Track id of a cache file named `<track id>_<QUALITY>.audio`.
@@ -1387,56 +2022,49 @@ impl AudioCache {
             .map(|(id, _)| id.to_string())
     }
 
-    /// Bring the cache back under its size limit, least recently used first.
+    /// Bring the cache back under its size limits, least recently used first.
     pub fn enforce_quota(&self) -> Result<(), CacheError> {
-        self.evict(&std::collections::HashMap::new(), &[])
+        self.evict(&Default::default(), &[], &Default::default())
             .map(|_| ())
     }
 
-    /// Bring the cache back under its size limit, deleting the tracks that are
-    /// least worth keeping: lowest play score first, then least recently used.
-    /// Tracks in `protect` (playing or about to play) are never deleted.
-    /// Returns how many files were removed.
+    /// Bring every connected location back under its size limit, deleting the
+    /// tracks least worth keeping: lowest play score first, then least
+    /// recently used. Tracks in `protect` (playing or about to play) and in
+    /// `downloads` are never deleted. Returns how many files were removed.
     pub fn evict(
         &self,
         scores: &std::collections::HashMap<String, f64>,
         protect: &[String],
+        downloads: &std::collections::HashSet<String>,
     ) -> Result<usize, CacheError> {
-        let max_bytes = self.max_bytes();
-        let mut files = Vec::new();
-        let mut total_size = 0u64;
-        for entry in std::fs::read_dir(&self.base_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let Some(track_id) = Self::track_id_of(&path) else {
-                continue;
-            };
-            let meta = entry.metadata()?;
-            total_size += meta.len();
-            let score = scores.get(&track_id).copied().unwrap_or(0.0);
-            files.push((
-                path,
-                meta.len(),
-                score,
-                meta.accessed().unwrap_or(UNIX_EPOCH),
-                track_id,
-            ));
-        }
-        if total_size <= max_bytes {
-            return Ok(0);
-        }
-        files.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.3.cmp(&b.3)));
         let mut removed = 0;
-        for (path, size, _, _, track_id) in files {
-            if total_size <= max_bytes {
-                break;
+        for location in self.locations().iter().filter(|l| l.connected()) {
+            let mut total_size = 0u64;
+            let mut files = Vec::new();
+            for (path, track_id, meta) in
+                audio_files(&location.dir).filter(|(path, _, _)| ours(path))
+            {
+                total_size += meta.len();
+                let score = scores.get(&track_id).copied().unwrap_or(0.0);
+                let used = meta.accessed().unwrap_or(UNIX_EPOCH);
+                files.push((path, meta.len(), score, used, track_id));
             }
-            if protect.contains(&track_id) {
-                continue;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total_size = total_size.saturating_sub(size);
-                removed += 1;
+            files.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.3.cmp(&b.3)));
+            let limit = free_bytes(&location.dir).map_or(location.max_bytes, |free| {
+                room(location.max_bytes, total_size, free)
+            });
+            for (path, size, _, _, track_id) in files {
+                if total_size <= limit {
+                    break;
+                }
+                if protect.contains(&track_id) || downloads.contains(&track_id) {
+                    continue;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    total_size = total_size.saturating_sub(size);
+                    removed += 1;
+                }
             }
         }
         Ok(removed)
@@ -1687,6 +2315,12 @@ pub fn default_db_path() -> Result<PathBuf, CacheError> {
 
 pub fn default_audio_cache_dir() -> Result<PathBuf, CacheError> {
     let base = dirs::cache_dir().ok_or(CacheError::NoDir)?;
+    Ok(base.join("tidal-rust").join("vault"))
+}
+
+/// Where versions before encryption kept plain audio.
+pub fn plain_audio_cache_dir() -> Result<PathBuf, CacheError> {
+    let base = dirs::cache_dir().ok_or(CacheError::NoDir)?;
     Ok(base.join("tidal-rust").join("audio"))
 }
 
@@ -1700,9 +2334,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_tracks_survive_until_the_last_download_is_removed() {
+        let meta = MetadataCache::in_memory().unwrap();
+        let track = |id: &str| TrackItem {
+            id: id.into(),
+            ..Default::default()
+        };
+        meta.add_downloads(&[track("5"), track("6")], Some("playlist:A"))
+            .unwrap();
+        meta.add_downloads(&[track("5")], Some("album:A")).unwrap();
+        meta.add_downloads(&[track("6")], None).unwrap();
+        assert!(!meta.has_download("", Some("5")));
+        assert!(meta.has_download("", Some("6")));
+        assert!(
+            meta.remove_downloads(&[], Some("playlist:A"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!meta.has_download("playlist:A", None));
+        assert!(meta.has_download("album:A", None));
+        assert_eq!(meta.downloads(), ["5", "6"]);
+        assert_eq!(meta.remove_downloads(&[], Some("album:A")).unwrap(), ["5"]);
+        assert_eq!(meta.downloads(), ["6"]);
+        meta.remove_downloads(&["6".into()], None).unwrap();
+        assert!(meta.downloads().is_empty());
+    }
+
+    #[test]
     fn logging_out_keeps_preferences_pins_and_eqs_but_not_account_data() {
         let cache = MetadataCache::in_memory().unwrap();
-        for key in ["settings", "dsp", "autoeq_index", "pins", "home", "favorites"] {
+        for key in [
+            "settings",
+            "dsp",
+            "autoeq_index",
+            "pins",
+            "home",
+            "favorites",
+        ] {
             cache.put_json(key, "{}").unwrap();
         }
         cache.clear_json().unwrap();
@@ -1809,7 +2477,7 @@ mod tests {
         cache.live_for("3", "MAX");
         cache.mark_partial_live("3", "MAX");
 
-        cache.clear().unwrap();
+        cache.clear(&Default::default()).unwrap();
 
         assert!(dir.is_dir());
         assert!(!done.exists());
@@ -1870,7 +2538,9 @@ mod tests {
         // 400 bytes on disk, limit 250: two files must go. "never" (score 0) and
         // "playing" (score 0) are the cheapest, but "playing" is protected, so
         // the next cheapest, "rare", goes instead.
-        let removed = cache.evict(&scores, &["playing".to_string()]).unwrap();
+        let removed = cache
+            .evict(&scores, &["playing".to_string()], &Default::default())
+            .unwrap();
         assert_eq!(removed, 2);
         assert!(cache.get_cached("fav", "MAX").is_some());
         assert!(cache.get_cached("playing", "MAX").is_some());
@@ -1878,8 +2548,10 @@ mod tests {
         assert!(cache.get_cached("rare", "MAX").is_none());
 
         // Raising the limit stops eviction.
-        cache.set_max_bytes(10_000);
-        assert_eq!(cache.evict(&scores, &[]).unwrap(), 0);
+        let mut locations = cache.locations();
+        locations[0].max_bytes = 10_000;
+        cache.set_locations(locations);
+        assert_eq!(cache.evict(&scores, &[], &Default::default()).unwrap(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2106,10 +2778,10 @@ mod tests {
         }
         let dest = dir.join("play.tmp");
         let n = write_playable_concat(&dir, &dest, 5, 6).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"IE");
+        assert_eq!(tide_vault::read(&dest).unwrap(), b"IE");
         assert_eq!(n, 2);
         let n = write_playable_concat(&dir, &dest, 1, 6).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"IAB");
+        assert_eq!(tide_vault::read(&dest).unwrap(), b"IAB");
         assert_eq!(n, 3);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2178,9 +2850,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path.extension().and_then(|s| s.to_str()), Some("tmp"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"S0S8S9");
+        assert_eq!(tide_vault::read(&path).unwrap(), b"S0S8S9");
         assert_eq!(cache.playable_index("t", "MAX"), 8);
         server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_track_is_fetched_to_the_temporary_folder() {
+        let (urls, server, _) = serve_segments(vec![b"S0".to_vec(), b"S1".to_vec()]).await;
+        let dir = std::env::temp_dir().join(format!("tide_temp_only_{}", std::process::id()));
+        let cache = AudioCache::with_dir(dir.clone(), 10_000_000).unwrap();
+        cache.set_temporary("t", true);
+        let path = cache.fetch_or_cache("t", "MAX", &urls).await.unwrap();
+        assert!(!path.starts_with(&dir));
+        assert!(cache.saved_tracks().is_empty());
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir.with_extension("stream"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2202,7 +2888,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path.extension().and_then(|s| s.to_str()), Some("tmp"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"S0S1S2");
+        assert_eq!(tide_vault::read(&path).unwrap(), b"S0S1S2");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cache.take_saved_change() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cache.saved_tracks().contains("t"));
         server.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2230,7 +2924,7 @@ mod tests {
             live.requested_ms
                 .store(10_000 * k + 5_000, Ordering::Relaxed)
         };
-        let read = || String::from_utf8(std::fs::read(&tmp).unwrap()).unwrap();
+        let read = || String::from_utf8(tide_vault::read(&tmp).unwrap()).unwrap();
 
         seek_block(1);
         publish_playable(&parts, &tmp, &have, &live, 12, true).unwrap();
@@ -2269,5 +2963,309 @@ mod tests {
         assert_eq!(read(), "S0S2S3S4S5S6S7");
         assert_eq!(live.playable_gen.load(Ordering::Relaxed), gen0 + 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn location(root: &Path, name: &str, max_bytes: u64, enabled: bool) -> Location {
+        Location {
+            root: root.join(name),
+            dir: root.join(name).join("TIDE Audio"),
+            max_bytes,
+            enabled,
+        }
+    }
+
+    fn save(location: &Location, id: &str, bytes: usize) {
+        std::fs::create_dir_all(&location.dir).unwrap();
+        std::fs::write(location.dir.join(file_name(id, "MAX")), vec![0u8; bytes]).unwrap();
+    }
+
+    #[test]
+    fn plain_audio_from_an_earlier_version_is_sealed_and_moved() {
+        let root = std::env::temp_dir().join(format!("tide_adopt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (old, new) = (root.join("audio"), root.join("vault"));
+        std::fs::create_dir_all(old.join("9_MAX.parts")).unwrap();
+        std::fs::write(old.join("7_MAX.audio"), b"plain audio").unwrap();
+
+        assert_eq!(AudioCache::adopt_plain_files(&old, &new), 1);
+
+        let sealed = new.join("7_MAX.audio");
+        assert!(tide_vault::is_sealed(&sealed));
+        assert_eq!(tide_vault::read(&sealed).unwrap(), b"plain audio");
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn saved(track: &str) -> SavedFile {
+        SavedFile {
+            track: track.into(),
+            quality: "MAX".into(),
+            bytes: 1,
+        }
+    }
+
+    #[test]
+    fn rescan_replaces_a_locations_rows_and_others_keep_theirs() {
+        let meta = MetadataCache::in_memory().unwrap();
+        meta.replace_saved_files("a", &[saved("1"), saved("2")])
+            .unwrap();
+        meta.replace_saved_files("b", &[saved("3")]).unwrap();
+        meta.replace_saved_files("a", &[saved("2")]).unwrap();
+        let in_dirs = |dirs: &[&str]| {
+            meta.tracks_saved_in(&dirs.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(in_dirs(&["a"]), ["2".to_string()].into());
+        assert_eq!(in_dirs(&["b"]), ["3".to_string()].into());
+        meta.forget_saved_files("b");
+        assert!(in_dirs(&["b"]).is_empty());
+    }
+
+    #[test]
+    fn scan_lists_connected_readable_files_per_location() {
+        let root = std::env::temp_dir().join(format!("tide_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let one = location(&root, "one", 1000, true);
+        let two = location(&root, "two", 1000, false);
+        let gone = location(&root, "gone", 1000, true);
+        save(&one, "1", 5);
+        save(&two, "1", 5);
+        std::fs::create_dir_all(&one.root).unwrap();
+        std::fs::create_dir_all(&two.root).unwrap();
+        // Sealed by another computer's key.
+        let foreign = one.dir.join(file_name("2", "MAX"));
+        tide_vault::write(&foreign, b"x").unwrap();
+        let mut bytes = std::fs::read(&foreign).unwrap();
+        bytes[8] ^= 1;
+        std::fs::write(&foreign, bytes).unwrap();
+        let cache = AudioCache::with_temp(root.join("stream"));
+        cache.set_locations(vec![one.clone(), two.clone(), gone]);
+
+        let scan = cache.scan();
+
+        let dirs: Vec<&PathBuf> = scan.iter().map(|(dir, _)| dir).collect();
+        assert_eq!(dirs, [&one.dir, &two.dir]);
+        for (_, files) in &scan {
+            let tracks: Vec<&str> = files.iter().map(|f| f.track.as_str()).collect();
+            assert_eq!(tracks, ["1"]);
+        }
+        assert_eq!(cache.saved_tracks().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn promote_copies_a_played_temporary_file() {
+        let root = std::env::temp_dir().join(format!("tide_promote_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let card = location(&root, "card", 1000, true);
+        std::fs::create_dir_all(root.join("stream")).unwrap();
+        std::fs::write(root.join("stream").join(file_name("1", "MAX")), b"abc").unwrap();
+        let cache = AudioCache::with_temp(root.join("stream"));
+        cache.set_locations(vec![card.clone()]);
+        assert!(!cache.promote("1").unwrap(), "nowhere to keep it");
+
+        std::fs::create_dir_all(&card.root).unwrap();
+        assert!(!cache.take_saved_change());
+        assert!(cache.promote("1").unwrap());
+        assert!(cache.take_saved_change());
+        assert!(!cache.take_saved_change());
+
+        assert!(cache.get_cached("1", "MAX").unwrap().starts_with(&card.dir));
+        assert!(!cache.promote("1").unwrap(), "already kept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_nearly_full_drive_lowers_the_limit() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(room(100 * GB, 10 * GB, 50 * GB), 60 * GB - FREE_RESERVE);
+        assert_eq!(room(20 * GB, 10 * GB, 50 * GB), 20 * GB);
+        assert_eq!(room(100 * GB, 10 * GB, 0), 10 * GB - FREE_RESERVE);
+    }
+
+    #[test]
+    fn a_segment_appears_only_once_it_is_whole() {
+        let dir = std::env::temp_dir().join(format!("tide_segment_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_segment(&part_file(&dir, 1), b"abc").unwrap();
+        assert_eq!(tide_vault::read(&part_file(&dir, 1)).unwrap(), b"abc");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_location_that_cannot_be_written_falls_back_to_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+        let (urls, server, _) = serve_segments(vec![b"S0".to_vec(), b"S1".to_vec()]).await;
+        let dir = std::env::temp_dir().join(format!("tide_full_{}", std::process::id()));
+        let cache = AudioCache::with_dir(dir.clone(), 10_000_000).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let path = cache.fetch_or_cache("t", "MAX", &urls).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!path.unwrap().starts_with(&dir));
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir.with_extension("stream"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn foreign_file(path: &Path) -> Vec<u8> {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        tide_vault::write(path, b"theirs").unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[8] ^= 1;
+        std::fs::write(path, &bytes).unwrap();
+        assert!(!tide_vault::is_readable(path));
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_foreign_track_survives_offline_assembly_and_promotion() {
+        let root = std::env::temp_dir().join(format!("tide_collision_{}", std::process::id()));
+        let dir = root.join("card");
+        let cache = AudioCache::with_dir(dir.clone(), 1000).unwrap();
+        let dest = dir.join("5_MAX.audio");
+        let original = foreign_file(&dest);
+        std::fs::create_dir_all(dir.join("5_MAX.parts")).unwrap();
+        tide_vault::write(&dir.join("5_MAX.parts/0000"), b"mine").unwrap();
+
+        let path = cache
+            .fetch_or_cache("5", "MAX", &["unused".into()])
+            .await
+            .unwrap();
+        assert!(path.starts_with(&cache.temp_dir));
+        assert_eq!(tide_vault::read(&path).unwrap(), b"mine");
+        assert!(!cache.promote("5").unwrap());
+        assert_eq!(std::fs::read(dest).unwrap(), original);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreign_partials_are_neither_reused_nor_replaced() {
+        let root = std::env::temp_dir().join(format!("tide_part_collision_{}", std::process::id()));
+        let dir = root.join("card");
+        let cache = AudioCache::with_dir(dir.clone(), 1000).unwrap();
+        let (urls, server, _) = serve_segments(vec![b"mine".to_vec()]).await;
+        for (id, suffix) in [
+            ("1", "tmp"),
+            ("2", "parts/0000"),
+            ("3", "tmp.new"),
+            ("4", "audio.new"),
+        ] {
+            let foreign = dir.join(format!("{id}_MAX.{suffix}"));
+            let original = foreign_file(&foreign);
+            assert!(cache.get_playable(id, "MAX").is_none());
+            let path = cache.fetch_or_cache(id, "MAX", &urls).await.unwrap();
+            assert!(path.starts_with(&cache.temp_dir));
+            assert_eq!(tide_vault::read(&path).unwrap(), b"mine");
+            assert_eq!(std::fs::read(foreign).unwrap(), original);
+        }
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_leaves_foreign_sources_and_occupied_destinations_alone() {
+        let root =
+            std::env::temp_dir().join(format!("tide_adopt_collision_{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        let files = [
+            old.join("1_MAX.audio"),
+            old.join("2_MAX.parts/0000"),
+            new.join("3_MAX.audio"),
+            old.join("4_MAX.sealing"),
+        ];
+        let originals = files.each_ref().map(|path| foreign_file(path));
+        for name in ["3_MAX.audio", "4_MAX.audio"] {
+            std::fs::write(old.join(name), b"plain").unwrap();
+        }
+        assert_eq!(AudioCache::adopt_plain_files(&old, &new), 0);
+        for (path, original) in files.iter().zip(originals) {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+        for name in ["3_MAX.audio", "4_MAX.audio"] {
+            assert_eq!(std::fs::read(old.join(name)).unwrap(), b"plain");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn another_computers_files_are_never_deleted() {
+        let dir = std::env::temp_dir().join(format!("tide_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AudioCache::with_dir(dir.clone(), 1).unwrap();
+        let theirs = |name: &str| {
+            let path = dir.join(name);
+            foreign_file(&path);
+            path
+        };
+        let audio = theirs("5_MAX.audio");
+        let partial = theirs("6_MAX.tmp");
+        std::fs::create_dir_all(dir.join("7_MAX.parts")).unwrap();
+        let part = theirs("7_MAX.parts/0000");
+
+        cache
+            .evict(&Default::default(), &[], &Default::default())
+            .unwrap();
+        cache.clear(&Default::default()).unwrap();
+        cache.remove("5");
+        cache.remove_stale_partials();
+
+        assert!(audio.exists() && partial.exists() && part.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saves_follow_the_order_and_never_overflow_to_a_switched_off_location() {
+        let root = std::env::temp_dir().join(format!("tide_locations_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let card = location(&root, "card", 1000, true);
+        let mac = location(&root, "mac", 1000, false);
+        std::fs::create_dir_all(&card.root).unwrap();
+        std::fs::create_dir_all(&mac.root).unwrap();
+        let cache = AudioCache::with_temp(root.join("stream"));
+        cache.set_locations(vec![card.clone(), mac.clone()]);
+        assert!(cache.file_path("1", "MAX").starts_with(&card.dir));
+
+        // Unplugged: only the temporary folder is left, and it is not "saved".
+        std::fs::remove_dir_all(&card.root).unwrap();
+        assert_eq!(cache.save_location(), None);
+        assert!(cache.file_path("1", "MAX").starts_with(root.join("stream")));
+        std::fs::create_dir_all(root.join("stream")).unwrap();
+        std::fs::write(cache.file_path("1", "MAX"), b"x").unwrap();
+        assert!(cache.saved_tracks().is_empty());
+        cache.sweep_temp(&["1".into()]);
+        assert!(cache.get_cached("1", "MAX").is_some());
+        cache.sweep_temp(&[]);
+        assert!(cache.get_cached("1", "MAX").is_none());
+
+        // Switched off still plays what it already holds.
+        save(&mac, "2", 10);
+        assert!(cache.get_cached("2", "MAX").is_some());
+        assert_eq!(cache.saved_tracks().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn each_location_has_its_own_limit_and_downloads_are_never_evicted() {
+        let root = std::env::temp_dir().join(format!("tide_limits_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let small = location(&root, "small", 100, true);
+        let big = location(&root, "big", 10_000, true);
+        for id in ["keep", "old", "new"] {
+            save(&small, id, 90);
+        }
+        save(&big, "other", 500);
+        let cache = AudioCache::with_temp(root.join("stream"));
+        cache.set_locations(vec![small.clone(), big]);
+        let scores = [("new".to_string(), 5.0)].into();
+        let downloads = ["keep".to_string()].into();
+
+        assert_eq!(cache.evict(&scores, &[], &downloads).unwrap(), 2);
+
+        assert_eq!(
+            cache.saved_tracks(),
+            ["keep".to_string(), "other".to_string()].into()
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

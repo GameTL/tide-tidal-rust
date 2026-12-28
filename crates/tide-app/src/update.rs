@@ -1,6 +1,6 @@
 //! Over-the-air updates.
 //!
-//! Every release publishes `latest.json` next to its assets:
+//! Releases publish `latest.json` for macOS and `latest-windows-x64.json` for Windows:
 //!
 //! ```json
 //! { "version": "0.8.0", "url": ".../TIDE-0.8.0-macos-universal.app.zip",
@@ -9,13 +9,13 @@
 //!
 //! TIDE fetches it shortly after launch and every few hours. A newer version
 //! that the listener has not skipped brings up the update toast. "Update now"
-//! downloads the zip, checks its SHA-256 and the release key's signature over
-//! `version + sha256`, unpacks it next to the running app, swaps the two
-//! bundles and relaunches. Only release builds (built with `TIDE_UPDATES=1`)
+//! verifies the download hash and release signature, then runs the Windows
+//! installer or swaps the macOS bundle and relaunches. Only release builds (built with `TIDE_UPDATES=1`)
 //! check on their own; dev builds would otherwise replace themselves with the
 //! public release.
 
 use std::cell::RefCell;
+#[cfg(any(not(windows), test))]
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +31,10 @@ use crate::controller::{Ctx, Ui, on_ui};
 /// The running version, as CI stamped it into `Cargo.toml` before building.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(windows)]
+const MANIFEST_URL: &str =
+    "https://github.com/GameTL/tide-tidal-rust/releases/latest/download/latest-windows-x64.json";
+#[cfg(not(windows))]
 const MANIFEST_URL: &str =
     "https://github.com/GameTL/tide-tidal-rust/releases/latest/download/latest.json";
 /// Where "Download page" and the fallbacks send the listener.
@@ -109,21 +113,22 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// What the release key signs: the version and the zip's hash, so a valid
+/// What the release key signs: the version and the download's hash, so a valid
 /// signature cannot be moved to another version's manifest.
 fn signed_message(version: &str, sha256: &str) -> Vec<u8> {
-    format!(
-        "TIDE update v1\n{version}\n{}\n",
-        sha256.to_ascii_lowercase()
-    )
-    .into_bytes()
+    let domain = if cfg!(windows) {
+        "TIDE windows-x64 update v1"
+    } else {
+        "TIDE update v1"
+    };
+    format!("{domain}\n{version}\n{}\n", sha256.to_ascii_lowercase()).into_bytes()
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Check the downloaded zip against the manifest and the manifest against the key.
+/// Check the download against the manifest and the manifest against the key.
 fn verify(manifest: &Manifest, zip: &[u8], key: &[u8; 32]) -> anyhow::Result<()> {
     let actual = hex(&Sha256::digest(zip));
     if !actual.eq_ignore_ascii_case(manifest.sha256.trim()) {
@@ -135,18 +140,19 @@ fn verify(manifest: &Manifest, zip: &[u8], key: &[u8; 32]) -> anyhow::Result<()>
     let signature = Signature::from_slice(&raw).context("the update signature is malformed")?;
     let key = VerifyingKey::from_bytes(key).context("the release key is malformed")?;
     key.verify_strict(&signed_message(&manifest.version, &actual), &signature)
-        .map_err(|_| anyhow!("the update is not signed by the TIDE release key"))
+        .map_err(|_| anyhow!("Invalid update signature"))
 }
 
 async fn fetch_manifest() -> anyhow::Result<Manifest> {
-    let manifest = client()?
+    let response = client()?
         .get(manifest_url())
         .timeout(Duration::from_secs(30))
         .send()
-        .await?
-        .error_for_status()?
-        .json::<Manifest>()
         .await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!("the latest release has no update package for this platform");
+    }
+    let manifest = response.error_for_status()?.json::<Manifest>().await?;
     if parse_version(&manifest.version).is_none() {
         bail!(
             "the update manifest has no valid version ({:?})",
@@ -227,7 +233,7 @@ pub fn offered_version() -> Option<String> {
     OFFER.with(|o| o.borrow().as_ref().map(|m| m.version.clone()))
 }
 
-/// Update now: download, verify, swap the bundles and relaunch.
+/// Update now: download, verify, install and relaunch.
 pub fn install_now(ui: &Rc<Ui>) {
     let Some(manifest) = OFFER.with(|o| o.borrow().clone()) else {
         return;
@@ -236,6 +242,7 @@ pub fn install_now(ui: &Rc<Ui>) {
     if app.get_update_state() != state::AVAILABLE && app.get_update_state() != state::FAILED {
         return;
     }
+    #[cfg(not(windows))]
     let bundle = match replaceable_bundle() {
         Ok(bundle) => bundle,
         Err(why) => {
@@ -250,8 +257,14 @@ pub fn install_now(ui: &Rc<Ui>) {
     app.set_update_progress(0.0);
     app.set_update_state(state::DOWNLOADING.into());
     tokio::spawn(async move {
+        #[cfg(not(windows))]
         let result = download_and_install(&manifest, &bundle).await;
+        #[cfg(windows)]
+        let result = install_windows(&manifest).await;
         on_ui(move |ui| match result {
+            #[cfg(windows)]
+            Ok(()) => std::process::exit(0),
+            #[cfg(not(windows))]
             Ok(work) => relaunch(&bundle, &work),
             Err(e) => {
                 tracing::warn!("update failed: {e:#}");
@@ -263,10 +276,38 @@ pub fn install_now(ui: &Rc<Ui>) {
     });
 }
 
-async fn download_and_install(manifest: &Manifest, bundle: &Path) -> anyhow::Result<PathBuf> {
+#[cfg(windows)]
+async fn install_windows(manifest: &Manifest) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("cannot locate TIDE's installation")?;
+    let bytes = verified_download(manifest).await?;
+    let cache = dirs::cache_dir()
+        .context("cannot locate the update cache")?
+        .join("TIDE")
+        .join("updates");
+    tokio::fs::create_dir_all(&cache).await?;
+    let setup = cache.join("TIDE-setup.exe");
+    tokio::fs::write(&setup, bytes).await?;
+    // Inno Setup shows progress and any errors. Only a successful install
+    // launches the new copy, after this process has released the mutex.
+    std::process::Command::new(setup)
+        .args(["/SILENT", "/NORESTART", "/TIDEUPDATE"])
+        .arg(format!("/DIR={}", dir.display()))
+        .spawn()
+        .context("cannot start the Windows installer")?;
+    Ok(())
+}
+
+async fn verified_download(manifest: &Manifest) -> anyhow::Result<Vec<u8>> {
     let zip = download(manifest).await?;
     verify(manifest, &zip, &PUBLIC_KEY)?;
     on_ui(|ui| ui.app().set_update_state(state::INSTALLING.into()));
+    Ok(zip)
+}
+
+#[cfg(not(windows))]
+async fn download_and_install(manifest: &Manifest, bundle: &Path) -> anyhow::Result<PathBuf> {
+    let zip = verified_download(manifest).await?;
     let bundle = bundle.to_path_buf();
     tokio::task::spawn_blocking(move || swap_in(&bundle, &zip)).await?
 }
@@ -305,6 +346,7 @@ async fn download(manifest: &Manifest) -> anyhow::Result<Vec<u8>> {
 }
 
 /// The running app bundle, when it can be replaced in place.
+#[cfg(not(windows))]
 fn replaceable_bundle() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
@@ -325,6 +367,7 @@ fn replaceable_bundle() -> Result<PathBuf, String> {
 }
 
 /// `…/TIDE.app/Contents/MacOS/TIDE` → `…/TIDE.app`.
+#[cfg(not(windows))]
 fn bundle_of(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
@@ -336,7 +379,7 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Off Unix there is no app bundle to replace, so nothing counts as writable.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn writable(_path: &Path) -> bool {
     false
 }
@@ -354,6 +397,7 @@ fn writable(path: &Path) -> bool {
 /// Unpack `zip` next to `bundle` and swap the two. On return the new app is at
 /// `bundle` and the old one waits in the returned folder (as `old.app`) for
 /// the relaunch helper to remove it once TIDE has exited.
+#[cfg(not(windows))]
 fn swap_in(bundle: &Path, zip: &[u8]) -> anyhow::Result<PathBuf> {
     let parent = bundle.parent().context("TIDE has no parent folder")?;
     let pid = std::process::id();
@@ -405,6 +449,7 @@ fn swap_in(bundle: &Path, zip: &[u8]) -> anyhow::Result<PathBuf> {
 
 /// Quit and reopen the new TIDE. A detached shell waits for this process to
 /// exit, removes the old bundle and opens the new one.
+#[cfg(not(windows))]
 fn relaunch(bundle: &Path, work: &Path) {
     tracing::info!("update installed, relaunching");
     let script = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
@@ -511,6 +556,14 @@ mod tests {
             .arg(&zip_file)
             .arg("v1.2.3")
             .arg("https://example.invalid/TIDE.app.zip")
+            .env(
+                "TIDE_UPDATE_PLATFORM",
+                if cfg!(windows) {
+                    "windows-x64"
+                } else {
+                    "macos"
+                },
+            )
             .env("TIDE_UPDATE_KEY_FILE", &key_file)
             .env_remove("TIDE_UPDATE_KEY")
             .output()
@@ -533,6 +586,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn finds_the_bundle_around_the_executable() {
         assert_eq!(
             bundle_of(Path::new("/Applications/TIDE.app/Contents/MacOS/TIDE")),
@@ -542,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn swaps_the_bundle_in_place() {
         let root = std::env::temp_dir().join(format!("tide-update-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
